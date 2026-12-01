@@ -883,9 +883,14 @@ function addLogFile(log: LogEntry): void {
 }
 
 server.on("builder", (builder: Builder) => {
-    if (compareVersions(schedulerNpmVersion, builder.npmVersion) >= 1) {
+    // Builders must run exactly the scheduler's version, older or newer. The
+    // builder reacts to version_mismatch by reinstalling required_version and
+    // restarting, so this is also what rolls builders back when the scheduler
+    // is pinned to an older release. Plain string comparison also means an
+    // empty or malformed version is rejected instead of throwing.
+    if (builder.npmVersion !== schedulerNpmVersion) {
         console.log(
-            `builder ${builder.ip} has bad npm version: ${builder.npmVersion} should have been at least: ${schedulerNpmVersion}`
+            `builder ${builder.ip} has bad npm version: ${builder.npmVersion} should have been: ${schedulerNpmVersion}`
         );
         builder.send({ type: "version_mismatch", required_version: schedulerNpmVersion, code: 1 });
         return;
