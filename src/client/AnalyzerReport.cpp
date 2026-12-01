@@ -16,7 +16,9 @@
 #include "AnalyzerReport.h"
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -211,7 +213,8 @@ std::string percentEncode(const std::string &path)
     static const char hex[] = "0123456789ABCDEF";
     std::string ret;
     for (unsigned char ch : path) {
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || isDigit(static_cast<char>(ch)) || strchr("-_.~/", ch)) {
+        // The characters clang's sarif writer leaves alone in a path.
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || isDigit(static_cast<char>(ch)) || (ch && strchr("/-._~:@!$&'()*+,;=", ch))) {
             ret += static_cast<char>(ch);
         } else {
             ret += '%';
@@ -245,8 +248,16 @@ std::string percentDecode(const std::string &str)
     return ret;
 }
 
+// clang names sarif artifacts by their real path; the files are on this
+// machine, so resolve them the same way. Failing that, make it absolute.
 std::string absolutePath(const std::string &path, const std::string &cwd)
 {
+    {
+        const std::string full = !path.empty() && path[0] != '/' && !cwd.empty() ? cwd + '/' + path : path;
+        char resolved[PATH_MAX];
+        if (::realpath(full.c_str(), resolved))
+            return resolved;
+    }
     if (!path.empty() && path[0] == '/')
         return path;
     std::string relative = path;
@@ -308,16 +319,23 @@ LineMap LineMap::create(const unsigned char *data, size_t size)
     return ret;
 }
 
-bool LineMap::map(size_t physicalLine, std::string *file, size_t *line) const
+bool LineMap::map(size_t physicalLine, std::string *file, size_t *line, uint32_t *order, bool strict) const
 {
     auto it = std::upper_bound(mEntries.begin(), mEntries.end(), physicalLine, [](size_t value, const Entry &entry) {
         return value < entry.physicalLine;
     });
     if (it == mEntries.begin())
         return false;
+    const auto next = it;
     --it;
+    if (strict && next != mEntries.end() && next->file == it->file && it->line + (physicalLine - it->physicalLine) >= next->line &&
+        next->line >= it->line) {
+        return false;
+    }
     *file = mFiles[it->file];
     *line = it->line + (physicalLine - it->physicalLine);
+    if (order)
+        *order = it->file;
     return true;
 }
 
@@ -484,22 +502,36 @@ bool rewritePlist(const std::string &in, const LineMap &map, const std::string &
             *error = "malformed ExecutedLines in plist";
             return false;
         }
-        std::map<size_t, std::set<long long>> executed;
+        // clang emits these keyed by file ID, in file ID order, which is the
+        // order the files were entered in. Group by that order rather than by
+        // the new file index so a file seen here for the first time gets the
+        // index a local run would have given it.
+        std::map<std::pair<uint32_t, std::string>, std::set<long long>> executed;
         while (expect(in, &p, "<key>")) {
             long long file;
             if (!readNumber(in, &p, &file) || !expect(in, &p, "</key>") || !expect(in, &p, "<array>")) {
                 *error = "malformed ExecutedLines entry in plist";
                 return false;
             }
+            if (file < 0 || static_cast<size_t>(file) >= oldFiles.size()) {
+                *error = "file index out of range in ExecutedLines";
+                return false;
+            }
             long long line;
             while (readIntegerElement(in, &p, &line)) {
-                size_t newFile;
-                long long newLine;
-                if (!mapLocation(file, line, &newFile, &newLine)) {
-                    *error = "file index out of range in ExecutedLines";
-                    return false;
+                std::string name;
+                size_t newLine;
+                uint32_t order;
+                if (isBuffer[file]) {
+                    // Lines rewrite-includes added have no place in the real
+                    // file; a local run never sees them.
+                    if (line > 0 && map.map(static_cast<size_t>(line), &name, &newLine, &order, true)) {
+                        executed[std::make_pair(order, name)].insert(static_cast<long long>(newLine));
+                    }
+                } else {
+                    // Not in the buffer; sort after everything that is.
+                    executed[std::make_pair(UINT32_MAX, oldFiles[file])].insert(line);
                 }
-                executed[newFile].insert(newLine);
             }
             if (!expect(in, &p, "</array>")) {
                 *error = "malformed ExecutedLines array in plist";
@@ -513,7 +545,7 @@ bool rewritePlist(const std::string &in, const LineMap &map, const std::string &
         result += executedKey;
         result += "\n  <dict>\n";
         for (const auto &entry : executed) {
-            result += "   <key>" + std::to_string(entry.first) + "</key>\n   <array>\n";
+            result += "   <key>" + std::to_string(files.intern(entry.first.second)) + "</key>\n   <array>\n";
             for (long long line : entry.second) {
                 result += "    <integer>" + std::to_string(line) + "</integer>\n";
             }
@@ -625,7 +657,8 @@ bool rewriteSarif(const std::string &in, const LineMap &map, const std::string &
                 const size_t index = artifactFor(uri, bufferTemplate, path);
                 artifactLocation = { { "uri", uri }, { "index", index } };
                 (*region)["startLine"] = line;
-                if (region->contains("endLine") && (*region)["endLine"].is_number_integer()) {
+                // clang writes endLine 0 when the range has no valid end; keep it.
+                if (region->contains("endLine") && (*region)["endLine"].is_number_integer() && (*region)["endLine"].get<long long>() > 0) {
                     std::string endFile;
                     size_t endLine;
                     if (map.map((*region)["endLine"].get<size_t>(), &endFile, &endLine) && endFile == file) {

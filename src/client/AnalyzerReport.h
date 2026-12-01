@@ -40,7 +40,15 @@ public:
 
     // Maps a 1-based line of the preprocessed buffer to the file and 1-based
     // line it came from. Returns false for lines before the first line marker.
-    bool map(size_t physicalLine, std::string *file, size_t *line) const;
+    // *order, if given, ranks the file by where the buffer first enters it,
+    // which is the order clang assigns its file IDs in.
+    //
+    // When rewrite-includes re-evaluates a conditional it adds a few lines of
+    // its own with no line marker in front, then a marker that puts the line
+    // count back. Those lines map to lines of the real file they are not, ones
+    // the next marker claims again. strict rejects them; otherwise they map the
+    // way clang's own presumed locations do.
+    bool map(size_t physicalLine, std::string *file, size_t *line, uint32_t *order = nullptr, bool strict = false) const;
 
 private:
     struct Entry
