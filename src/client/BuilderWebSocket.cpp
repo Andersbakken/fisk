@@ -64,7 +64,11 @@ void BuilderWebSocket::onMessage(MessageType messageType, const void *bytes, siz
         const bool hasIndex = index.is_array();
         data.exitCode = msg.value("exitCode", -1);
         const std::string stdOut = msg.value("stdout", std::string());
-        const std::string stdErr = msg.value("stderr", std::string());
+        std::string stdErr = msg.value("stderr", std::string());
+        if (data.compilerArgs->flags & CompilerArgs::Analyze && !data.preprocessed->lineMap.empty()) {
+            // The analyzer quotes buffer line numbers in some of its warnings.
+            stdErr = AnalyzerReport::fixMessages(stdErr, data.preprocessed->lineMap);
+        }
 
         if (data.exitCode) {
             std::string uncolored;

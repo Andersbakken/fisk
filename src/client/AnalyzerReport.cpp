@@ -339,6 +339,36 @@ bool LineMap::map(size_t physicalLine, std::string *file, size_t *line, uint32_t
     return true;
 }
 
+std::string fixMessages(const std::string &text, const LineMap &map)
+{
+    static const char needle[] = " line ";
+    std::string ret;
+    size_t pos = 0;
+    for (size_t found = text.find(needle); found != std::string::npos; found = text.find(needle, found + 1)) {
+        if (found < 3)
+            continue;
+        const std::string preposition = text.substr(found - 3, 3);
+        if (preposition != " on" && preposition != " at" && preposition != " to")
+            continue;
+        size_t digits = found + strlen(needle);
+        size_t end = digits;
+        long long physicalLine;
+        if (!readNumber(text, &end, &physicalLine) || physicalLine <= 0 || text[digits] == '-')
+            continue;
+        std::string file;
+        size_t line;
+        if (!map.map(static_cast<size_t>(physicalLine), &file, &line))
+            continue;
+        ret.append(text, pos, digits - pos);
+        ret += std::to_string(line);
+        pos = end;
+    }
+    if (!pos)
+        return text;
+    ret.append(text, pos, std::string::npos);
+    return ret;
+}
+
 bool rewritePlist(const std::string &in, const LineMap &map, const std::string &sourceBasename, std::string *out, std::string *error)
 {
     // The files array comes after the diagnostics that index into it.
@@ -561,7 +591,7 @@ bool rewritePlist(const std::string &in, const LineMap &map, const std::string &
     }
     result += " </array>";
     result.append(in, filesEnd, std::string::npos);
-    *out = std::move(result);
+    *out = fixMessages(result, map);
     return true;
 }
 
@@ -697,6 +727,23 @@ bool rewriteSarif(const std::string &in, const LineMap &map, const std::string &
             if (it.key() != "artifacts")
                 walk(it.value());
         }
+        std::function<void(nlohmann::json &)> fixText = [&](nlohmann::json &node) {
+            if (node.is_object()) {
+                for (auto it = node.begin(); it != node.end(); ++it) {
+                    if (it.key() == "text" && it.value().is_string()) {
+                        it.value() = fixMessages(it.value().get<std::string>(), map);
+                    } else {
+                        fixText(it.value());
+                    }
+                }
+            } else if (node.is_array()) {
+                for (nlohmann::json &child : node) {
+                    fixText(child);
+                }
+            }
+        };
+        if (run.contains("results"))
+            fixText(run["results"]);
         run["artifacts"] = std::move(newArtifacts);
     }
     *out = doc.dump(2);

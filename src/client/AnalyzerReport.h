@@ -63,6 +63,11 @@ private:
     std::vector<Entry> mEntries;
 };
 
+// Analyzer messages quote buffer line numbers too ("Execution continues on
+// line N", "declared on line N", "Control jumps to line N"). Rewrites any
+// "on line N", "at line N" or "to line N" in text to the real file's line.
+std::string fixMessages(const std::string &text, const LineMap &map);
+
 // sourceBasename is the basename of the translation unit; the builder names its
 // copy of the preprocessed buffer after it. cwd resolves relative file names
 // for formats that want absolute paths. On failure these return false and set
