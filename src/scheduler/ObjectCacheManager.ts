@@ -1,5 +1,6 @@
 import { NodeData } from "./NodeData";
 import { SHA1Data } from "./SHA1Data";
+import { isVerbose, verbose } from "./Verbose";
 import { prettySize } from "./prettySize";
 import EventEmitter from "events";
 import assert from "assert";
@@ -78,7 +79,8 @@ export class ObjectCacheManager extends EventEmitter {
         this.pendingTransferTimeoutMs = option.int("object-cache-transfer-timeout", 5 * 60 * 1000);
         this.distributeOnInsertion = Boolean(option("distribute-object-cache-on-insertion"));
         this.distributeOnCacheHit = Boolean(option("distribute-object-cache-on-cache-hit"));
-        this.log = Boolean(option("log-object-cache"));
+        // --verbose implies --log-object-cache
+        this.log = Boolean(option("log-object-cache")) || isVerbose();
     }
 
     clear(): void {
@@ -201,10 +203,10 @@ export class ObjectCacheManager extends EventEmitter {
 
         if ("nodes" in query) {
             const nodes: Record<string, unknown> = {};
-            const verbose = "verbose" in query;
+            const verboseDump = "verbose" in query;
             this.byNode.forEach((value, key) => {
                 const data: Record<string, unknown> = {
-                    sha1s: verbose ? Array.from(value.sha1s) : value.sha1s.size,
+                    sha1s: verboseDump ? Array.from(value.sha1s) : value.sha1s.size,
                     maxSize: prettySize(value.maxSize),
                     size: prettySize(value.size)
                 };
@@ -350,7 +352,7 @@ export class ObjectCacheManager extends EventEmitter {
         }
         commands.forEach((value, key) => {
             if (value.objects.length) {
-                console.log(
+                verbose(
                     `sending ${value.objects.length}/${this.bySHA1.size} fetch_cache_objects to ${key.ip}:${key.port}`
                 );
                 if (ret) {

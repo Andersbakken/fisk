@@ -1,3 +1,4 @@
+import { verbose } from "./Verbose";
 import EventEmitter from "events";
 import type { Options } from "@jhanssen/options";
 import type WebSocket from "ws";
@@ -69,7 +70,7 @@ export class Client extends EventEmitter {
     ping(): void {
         if (this.option && this.pingSent) {
             const max = this.option.int("max-pong-interval", 60000);
-            console.log("checking ping", max, Date.now() - max, this.pingSent);
+            verbose("checking ping", max, Date.now() - max, this.pingSent);
             if (Date.now() - max > this.pingSent) {
                 this.ws.close();
                 return;

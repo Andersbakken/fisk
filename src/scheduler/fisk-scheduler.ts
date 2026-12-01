@@ -6,6 +6,7 @@ import { ObjectCacheManager } from "./ObjectCacheManager";
 import { Peak } from "./Peak";
 import { Server } from "./Server";
 import { common as commonFunc } from "../common";
+import { isVerbose, setVerbose, verbose } from "./Verbose";
 import { setrlimit } from "@andersbakken/fisk-native";
 import assert from "assert";
 import bytes from "bytes";
@@ -38,6 +39,7 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
 
 Options:
   --port=PORT                  Listen port (default: 8097)
+  --verbose                    Verbose logging (implies --log-jobs and --log-object-cache)
   --securePort=PORT            TLS listen port (default: 8098)
   --key=PATH                   TLS key file
   --cert=PATH                  TLS certificate file
@@ -69,6 +71,7 @@ const option: Options = options({
     additionalFiles: ["fisk/scheduler.conf.override"]
 });
 const common = commonFunc(option);
+setVerbose(Boolean(option("verbose")));
 let nextCommandId = 0;
 
 const server = new Server(option, common.Version);
@@ -155,7 +158,7 @@ process.on("uncaughtException", (err: Error) => {
 const monitorsLog = option("monitor-log");
 // console.log is a synchronous write to journald, and at one line per job it is
 // enough volume for journald to start dropping messages.
-const logJobs = Boolean(option("log-jobs"));
+const logJobs = Boolean(option("log-jobs")) || isVerbose();
 
 server.on("error", (error) => {
     throw error;
@@ -505,10 +508,10 @@ function syncEnvironments(builder?: Builder): void {
     const needs = [];
     const unwanted = [];
     const compilerInfo: Record<string, CompilerInfo> = {};
-    console.log("scheduler has", Object.keys(Environments.instance.environments).sort());
+    verbose("scheduler has", Object.keys(Environments.instance.environments).sort());
     assert(builder.environments);
     assert(builder.system);
-    console.log("builder has", builder.ip, Object.keys(builder.environments).sort());
+    verbose("builder has", builder.ip, Object.keys(builder.environments).sort());
     for (const env in Environments.instance.environments) {
         if (env in builder.environments) {
             builder.environments[env] = -1;
@@ -525,8 +528,8 @@ function syncEnvironments(builder?: Builder): void {
             builder.environments[env] = true;
         }
     }
-    console.log("unwanted", unwanted);
-    console.log("needs", needs);
+    verbose("unwanted", unwanted);
+    verbose("needs", needs);
     if (unwanted.length) {
         builder.send({ type: "dropEnvironments", environments: unwanted });
     }
@@ -996,14 +999,14 @@ function requestEnvironment(compile: Compile): boolean {
     }
     pendingEnvironments[compile.environment] = true;
 
-    console.log(`Asking ${compile.name} ${compile.ip} to upload ${compile.environment}`);
+    verbose(`Asking ${compile.name} ${compile.ip} to upload ${compile.environment}`);
     compile.send({ type: "needsEnvironment" });
 
     let file: File | undefined;
     let gotLast = false;
     compile.on("uploadEnvironment", (environment) => {
         file = Environments.instance.prepare(environment);
-        console.log("Got environment message", environment, typeof file);
+        verbose("Got environment message", environment, typeof file);
         if (!file) {
             // we already have this environment
             console.error("already got environment", environment.message);
@@ -1021,7 +1024,7 @@ function requestEnvironment(compile: Compile): boolean {
             }
             if (env.last) {
                 gotLast = true;
-                console.log("Got environmentdata message", env.data.length, env.last);
+                verbose("Got environmentdata message", env.data.length, env.last);
             }
             file.save(env.data)
                 .then(() => {
@@ -1194,10 +1197,8 @@ server.on("compile", (compile: Compile) => {
             }
 
             for (let i = 0; i < usableEnvs.length; ++i) {
-                // console.log("checking builder", s.name, s.environments);
                 if (usableEnvs[i] in s.environments) {
                     const builderScore = score(s);
-                    // console.log("comparing", builderScore, bestScore);
                     if (
                         !builder ||
                         builderScore > bestScore ||
