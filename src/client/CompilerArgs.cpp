@@ -378,6 +378,11 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
                 goto end;
             }
             ret->analyzerOutput = ret->commandLine[i + 1];
+            // The driver only forwards this to cc1 as -analyzer-output. Send it in
+            // that form: builders that predate --analyze support skip -Xclang's
+            // operand but would take a bare format name for the source file.
+            ret->commandLine[i] = "-Xclang";
+            ret->commandLine[i + 1] = "-analyzer-output=" + ret->analyzerOutput;
             sha1(2);
             ++i;
             continue;
