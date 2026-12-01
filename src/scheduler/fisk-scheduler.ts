@@ -1105,37 +1105,55 @@ server.on("daemon", (daemon: DaemonConnection) => {
     daemons.add(daemon);
 });
 
-server.on("compile", (compile: Compile) => {
-    compile.on("log", (event: { message: string }) => {
-        addLogFile({ source: "client", ip: compile.ip, contents: event.message });
-    });
+interface JobRequest {
+    environment: string;
+    sourcePath: string;
+    ip: string;
+    name: string;
+    hostname: string;
+    user: string;
+    npmVersion: string;
+    sha1?: string;
+    builder?: string;
+    labels?: string[];
+}
 
-    // Every dead end below closes the client. On a real websocket fiskc did that
-    // for us by disconnecting; a job relayed by a daemon has no socket to drop, so
-    // without this it sits in DaemonConnection.jobs holding a Compile until the
-    // daemon notices fiskc exit -- which for these paths means all the way through
-    // the local compile fiskc falls back to.
-    if (clientTooOld(compile.npmVersion)) {
+type JobResult =
+    | { kind: "builder"; builder: Builder; data: Record<string, string | string[] | undefined | number> }
+    | { kind: "needsEnvironment" }
+    | { kind: "noBuilder"; reason: string }
+    | { kind: "versionMismatch" };
+
+// Undoes what a successful scheduleJob() reserved. The compile event handler
+// releases each reservation once when its connection closes or reports an error.
+function releaseJob(builder: Builder): void {
+    --builder.activeClients;
+    --activeJobs;
+}
+
+// The scheduling decision, independent of how the request arrived. A fiskc
+// talking straight to /compile and a daemon multiplexing a whole host's jobs
+// over /daemon both land here, so the two transports cannot drift on scoring,
+// counters or what the monitors are told.
+//
+// requestUpload() claims the upload on a direct Compile. A Compile relayed by a
+// DaemonConnection asks the client to reconnect with a dedicated upload socket.
+function scheduleJob(req: JobRequest, requestUpload: () => boolean): JobResult {
+    if (clientTooOld(req.npmVersion)) {
         ++jobsFailed;
-        compile.send("version_mismatch", { minimum_version: `${clientMinimumVersion}` });
-        compile.close();
-        return;
+        return { kind: "versionMismatch" };
     }
 
-    // console.log("request", compile.hostname, compile.ip, compile.environment);
-    const usableEnvs = Environments.instance.compatibleEnvironments(compile.environment);
-    if (!Environments.instance.hasEnvironment(compile.environment) && requestEnvironment(compile)) {
+    const usableEnvs = Environments.instance.compatibleEnvironments(req.environment);
+    if (!Environments.instance.hasEnvironment(req.environment) && requestUpload()) {
         ++jobsFailed;
-        return;
+        return { kind: "needsEnvironment" };
     }
-    // console.log("compatible environments", usableEnvs);
 
     if (!usableEnvs.length) {
-        console.log(`We're already waiting for ${compile.environment} and we don't have any compatible ones`);
-        compile.send("builder", {});
-        compile.close();
+        console.log(`We're already waiting for ${req.environment} and we don't have any compatible ones`);
         ++jobsFailed;
-        return;
+        return { kind: "noBuilder", reason: `waiting for environment ${req.environment}` };
     }
 
     const score = (s: Builder): number => {
@@ -1145,18 +1163,17 @@ server.on("compile", (compile: Compile) => {
     let builder: undefined | Builder;
     let bestScore = Number.MIN_SAFE_INTEGER;
     let env: undefined | string;
-    // console.log("got usableEnvs", usableEnvs);
-    // ### should have a function match(s) that checks for env, score and compile.builder etc
+    // ### should have a function match(s) that checks for env, score and req.builder etc
     let foundInCache = false;
 
     const filterBuilder = (s: Builder): boolean => {
-        if (compile.builder && compile.builder !== s.ip && compile.builder !== s.name) {
+        if (req.builder && req.builder !== s.ip && req.builder !== s.name) {
             return false;
         }
 
-        if (compile.labels) {
-            for (let i = 0; i < compile.labels.length; ++i) {
-                if (!s.labels || s.labels.indexOf(compile.labels[i]) === -1) {
+        if (req.labels) {
+            for (let i = 0; i < req.labels.length; ++i) {
+                if (!s.labels || s.labels.indexOf(req.labels[i]) === -1) {
                     return false;
                 }
             }
@@ -1164,8 +1181,8 @@ server.on("compile", (compile: Compile) => {
         return true;
     };
 
-    if (objectCache && compile.sha1) {
-        const data = objectCache.get(compile.sha1);
+    if (objectCache && req.sha1) {
+        const data = objectCache.get(req.sha1);
         if (data) {
             data.nodes.forEach((s) => {
                 if (!filterBuilder(s)) {
@@ -1219,36 +1236,28 @@ server.on("compile", (compile: Compile) => {
         });
     }
     if (!builder) {
-        if (compile.builder) {
-            ++jobsFailed;
+        ++jobsFailed;
+        if (req.builder) {
             console.log(
-                `Specific builder "${compile.builder}" was requested and we couldn't find a builder with that ${compile.environment}`
+                `Specific builder "${req.builder}" was requested and we couldn't find a builder with that ${req.environment}`
             );
-            compile.send("builder", {});
-            compile.close();
-            return;
+            return { kind: "noBuilder", reason: `no builder named ${req.builder}` };
         }
 
-        if (compile.labels) {
-            ++jobsFailed;
+        if (req.labels) {
             console.log(
-                `Specific labels "${compile.labels}" were specified we couldn't match ${compile.environment} with any builder with those labels`
+                `Specific labels "${req.labels}" were specified we couldn't match ${req.environment} with any builder with those labels`
             );
-            compile.send("builder", {});
-            compile.close();
-            return;
+            return { kind: "noBuilder", reason: `no builder with labels ${req.labels.join(" ")}` };
         }
-        ++jobsFailed;
-        console.log("No builder for you", compile.ip);
-        compile.send("builder", {});
-        compile.close();
-        return;
+        console.log("No builder for you", req.ip);
+        return { kind: "noBuilder", reason: "no builder available" };
     }
 
     const data: Record<string, string | string[] | undefined | number> = {};
-    if (env && env !== compile.environment) {
+    if (env && env !== req.environment) {
         data.environment = env;
-        data.extraArgs = Environments.instance.extraArgs(compile.environment, env);
+        data.extraArgs = Environments.instance.extraArgs(req.environment, env);
     }
     ++activeJobs;
     const utilization = activeJobs / capacity;
@@ -1269,7 +1278,7 @@ server.on("compile", (compile: Compile) => {
     ++builder.jobsScheduled;
     if (logJobs) {
         console.log(
-            `${compile.name} ${compile.ip} ${compile.sourcePath} was assigned to builder ${builder.ip} ${builder.port} ${builder.name} score: ${bestScore} objectCache: ${foundInCache}. ` +
+            `${req.name} ${req.ip} ${req.sourcePath} was assigned to builder ${builder.ip} ${builder.port} ${builder.name} score: ${bestScore} objectCache: ${foundInCache}. ` +
                 `Builder has ${builder.activeClients} and performed ${builder.jobsScheduled} jobs. Total active jobs is ${activeJobs}`
         );
     }
@@ -1279,14 +1288,13 @@ server.on("compile", (compile: Compile) => {
     data.ip = builder.ip;
     data.hostname = builder.hostname;
     data.port = builder.port;
-    compile.send("builder", data);
     jobStartedOrScheduled("jobScheduled", {
         client: {
-            name: compile.name,
-            hostname: compile.hostname,
-            ip: compile.ip,
-            user: compile.user,
-            labels: compile.labels
+            name: req.name,
+            hostname: req.hostname,
+            ip: req.ip,
+            user: req.user,
+            labels: req.labels
         },
         builder: {
             name: builder.name,
@@ -1296,13 +1304,60 @@ server.on("compile", (compile: Compile) => {
             port: builder.port
         },
         id: id,
-        sourcePath: compile.sourcePath
+        sourcePath: req.sourcePath
     });
     ++jobsScheduled;
+    return { kind: "builder", builder, data };
+}
+
+server.on("compile", (compile: Compile) => {
+    compile.on("log", (event: { message: string }) => {
+        addLogFile({ source: "client", ip: compile.ip, contents: event.message });
+    });
+
+    const result = scheduleJob(
+        {
+            environment: compile.environment,
+            sourcePath: compile.sourcePath,
+            ip: compile.ip,
+            name: compile.name,
+            hostname: compile.hostname,
+            user: compile.user,
+            npmVersion: compile.npmVersion,
+            sha1: compile.sha1,
+            builder: compile.builder,
+            labels: compile.labels
+        },
+        () => requestEnvironment(compile)
+    );
+
+    // Every dead end below closes the client. On a real websocket fiskc did that
+    // for us by disconnecting; a job relayed by a daemon has no socket to drop, so
+    // without this it sits in DaemonConnection.jobs holding a Compile until the
+    // daemon notices fiskc exit -- which for these paths means all the way through
+    // the local compile fiskc falls back to.
+    switch (result.kind) {
+        case "versionMismatch":
+            compile.send("version_mismatch", { minimum_version: `${clientMinimumVersion}` });
+            compile.close();
+            return;
+        case "needsEnvironment":
+            // requestEnvironment() already sent the message and took over the socket.
+            return;
+        case "noBuilder":
+            compile.send("builder", {});
+            compile.close();
+            return;
+        case "builder":
+            break;
+    }
+
+    compile.send("builder", result.data);
+
+    let builder: undefined | Builder = result.builder;
     compile.on("error", (msg) => {
         if (builder) {
-            --builder.activeClients;
-            --activeJobs;
+            releaseJob(builder);
             builder = undefined;
         }
         console.error(`compile error '${msg}' from ${compile.ip}`);
@@ -1311,8 +1366,7 @@ server.on("compile", (compile: Compile) => {
         // console.log("Client disappeared");
         compile.removeAllListeners();
         if (builder) {
-            --builder.activeClients;
-            --activeJobs;
+            releaseJob(builder);
             builder = undefined;
         }
     });
@@ -1413,7 +1467,7 @@ server.on("monitor", (client: Client) => {
                     if (files) {
                         files = files.reverse();
                     }
-                    console.log("sending files", files);
+                    verbose("sending files", files);
                     client.send({ type: "logFiles", files: files || [] });
                 });
                 break;
