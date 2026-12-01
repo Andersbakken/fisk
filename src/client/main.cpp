@@ -396,6 +396,19 @@ int main(int argc, char **argv)
             runLocal(reason);
         }
     }
+    if (data.compilerArgs->flags & CompilerArgs::Analyze && info.type != Client::CompilerType::Clang) {
+        // --analyze is a clang driver option. Whatever this compiler makes of it,
+        // let it do so locally rather than guess on a builder.
+        const std::string reason = "--analyze with a non-clang compiler";
+        if (daemonSocket.hasLocalSlot()) {
+            data.watchdog->stop();
+            Client::runLocal(reason);
+        }
+        if (daemonSocket.hasCppSlot()) {
+            daemonSocket.send(DaemonSocket::ReleaseCppSlot);
+        }
+        runLocal(reason);
+    }
     if (info.type == Client::CompilerType::Clang || info.type == Client::CompilerType::GCC) {
         const uint32_t cxxLanguages = CompilerArgs::CPlusPlus | CompilerArgs::CPlusPlusPreprocessed |
                                       CompilerArgs::ObjectiveCPlusPlus | CompilerArgs::ObjectiveCPlusPlusPreprocessed;

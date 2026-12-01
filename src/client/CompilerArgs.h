@@ -45,6 +45,9 @@ struct CompilerArgs
         HasDashMT = 0x000040,
         HasDashM32 = 0x000080,
         HasDashM64 = 0x000100,
+        // clang --analyze: run the static analyzer instead of compiling. The
+        // output (-o) is a report, not an object file.
+        Analyze = 0x000200,
         // Languages
         CPlusPlus = 0x0010000,
         C = 0x0020000,
@@ -80,8 +83,13 @@ struct CompilerArgs
         Local_Link,
         Local_NoIntegratedAs,
         Local_BinPath,
-        Local_CompileTest
+        Local_CompileTest,
+        Local_AnalyzerOutput
     };
+
+    // Value of --analyzer-output (or -analyzer-output= passed through -Xclang /
+    // -Xanalyzer). Empty means clang's default, which is plist.
+    std::string analyzerOutput;
 
     static const char *localReasonToString(LocalReason reason);
     static std::shared_ptr<CompilerArgs> create(std::vector<std::string> &&args, LocalReason *reason);

@@ -39,6 +39,7 @@ struct OptionArg
 };
 
 static const OptionArg argOptions[] = { { "--CLASSPATH", 1, Sha1 },
+                                        { "--analyzer-output", 1, Sha1 | SkipPreprocess },
                                         { "--assert", 1, Sha1 },
                                         { "--bootclasspath", 1, Sha1 },
                                         { "--classpath", 1, Sha1 },
@@ -77,7 +78,7 @@ static const OptionArg argOptions[] = { { "--CLASSPATH", 1, Sha1 },
                                         { "-G", 1, Sha1 },
                                         { "-I", 1, None },
                                         { "-MQ", 1, Sha1 | RequiredArgOnClangOnly },
-                                        { "-Xanalyzer", 1, Sha1 },
+                                        { "-Xanalyzer", 1, Sha1 | SkipPreprocess },
                                         { "-Xarch_device", 1, Sha1 },
                                         { "-Xarch_host", 1, Sha1 },
                                         { "-Xassembler", 1, Sha1 },
@@ -210,6 +211,27 @@ static inline const OptionArg *lookupOption(const std::string &arg)
     return nullptr;
 }
 
+// Analyzer options reach cc1 through -Xclang or -Xanalyzer. A few of them make
+// the analyzer read files other than the translation unit (cross-TU analysis,
+// API models), which a builder would not have.
+static bool analyzerArgNeedsLocal(const std::string &value)
+{
+    static const char *const needles[] = { "ctu-dir=", "ctu-invocation-list=", "enable-naive-ctu-analysis=true", "model-path=" };
+    for (const char *needle : needles) {
+        if (value.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Report formats we can produce remotely. The html flavours render the source
+// files into a directory of reports, which only works where the sources are.
+static bool isRemoteAnalyzerOutput(const std::string &format)
+{
+    return format.empty() || format == "plist" || format == "plist-multi-file" || format == "sarif" || format == "text";
+}
+
 static bool isProbablyClang()
 {
     const Client::Data &data = Client::data();
@@ -235,6 +257,9 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
     std::string hasArch;
     bool hasProfileDir = false;
     bool hasProfiling = false;
+    // Set when the previous cc1 argument was a bare -analyzer-output, whose
+    // value then arrives as the next -Xclang / -Xanalyzer argument.
+    bool pendingAnalyzerOutput = false;
 
     size_t i;
     if (Log::minLogLevel <= Log::Verbose || !Config::color) {
@@ -332,6 +357,29 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
         if (arg == "-c") {
             hasDashC = true;
             sha1();
+            continue;
+        }
+
+        if (arg == "--analyze") {
+            // Stands in for -c: one translation unit in, one report out. Kept in
+            // the preprocess command line too, where it makes clang define
+            // __clang_analyzer__ just as the analysis itself would.
+            ret->flags |= Analyze;
+            hasDashC = true;
+            sha1();
+            continue;
+        }
+
+        if (arg == "--analyzer-output") {
+            if (i + 1 >= ret->commandLine.size()) {
+                DEBUG("--analyzer-output without an argument, building local");
+                *localReason = Local_ParseError;
+                ret.reset();
+                goto end;
+            }
+            ret->analyzerOutput = ret->commandLine[i + 1];
+            sha1(2);
+            ++i;
             continue;
         }
 
@@ -464,18 +512,27 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
             continue;
         }
 
-        if (arg == "-Xclang") {
+        if (arg == "-Xclang" || arg == "-Xanalyzer") {
             if (i + 1 >= ret->commandLine.size()) {
-                DEBUG("-Xclang without an argument, building local");
+                DEBUG("%s without an argument, building local", arg.c_str());
                 *localReason = Local_ParseError;
                 ret.reset();
                 goto end;
             }
-            if (ret->commandLine[i + 1] == "-load") {
-                DEBUG("Extra files: %s. Run local", arg.c_str());
+            const std::string &value = ret->commandLine[i + 1];
+            if (value == "-load" || analyzerArgNeedsLocal(value)) {
+                DEBUG("Extra files: %s %s. Run local", arg.c_str(), value.c_str());
                 *localReason = Local_ExtraFiles;
                 ret.reset();
                 goto end;
+            }
+            if (pendingAnalyzerOutput) {
+                ret->analyzerOutput = value;
+                pendingAnalyzerOutput = false;
+            } else if (value == "-analyzer-output") {
+                pendingAnalyzerOutput = true;
+            } else if (!strncmp(value.c_str(), "-analyzer-output=", 17)) {
+                ret->analyzerOutput = value.substr(17);
             }
             sha1(2);
             ++i;
@@ -665,6 +722,13 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
             ret.reset();
             goto end;
         }
+    }
+
+    if (ret->flags & Analyze && !isRemoteAnalyzerOutput(ret->analyzerOutput)) {
+        DEBUG("Analyzer output %s needs the sources, running local", ret->analyzerOutput.c_str());
+        *localReason = Local_AnalyzerOutput;
+        ret.reset();
+        goto end;
     }
 
     if (!hasDashC) {
@@ -862,6 +926,8 @@ const char *CompilerArgs::localReasonToString(LocalReason reason)
             return "BinPath";
         case Local_CompileTest:
             return "CompileTest";
+        case Local_AnalyzerOutput:
+            return "AnalyzerOutput";
     }
     assert(0);
     return nullptr;
@@ -921,7 +987,8 @@ std::string CompilerArgs::output() const
         if (lastDot != std::string::npos) {
             output.resize(lastDot);
         }
-        output += ".o";
+        // clang --analyze names its report <base>.plist whatever the format.
+        output += (flags & Analyze) ? ".plist" : ".o";
         return output;
     }
 }
