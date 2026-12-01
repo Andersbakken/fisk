@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+#
+# Run the clang static analyzer over every translation unit in a compilation
+# database, through fiskc so the analyses are distributed like compiles.
+#
+# Each entry's compile command becomes
+#
+#   fiskc --fisk-compiler=<clang> <flags> --analyze --analyzer-output <fmt> -o <report>
+#
+# run in the entry's directory, with as many jobs in flight as -j says. fiskc
+# decides per job whether it can go to a builder; html reports, cross-TU
+# analysis and the like simply run locally.
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+# Options that only matter for producing an object file or its dependency
+# file. -c and -o are replaced by --analyze and our report path; the
+# dependency options would make every analysis rewrite the build's .d files.
+DROP_WITH_ARG = {"-o", "-MF", "-MT", "-MQ"}
+DROP = {"-c", "-MD", "-MMD", "-M", "-MM", "-MG", "-MP"}
+
+# Compiler launchers that may sit in front of the real compiler.
+LAUNCHERS = {"ccache", "sccache", "fiskc", "distcc", "icecc"}
+
+REPORT_EXTENSIONS = {"plist": "plist", "plist-multi-file": "plist", "sarif": "sarif"}
+
+
+def entry_arguments(entry):
+    if "arguments" in entry:
+        return list(entry["arguments"])
+    return shlex.split(entry["command"])
+
+
+def strip_launchers(args):
+    while len(args) > 1 and os.path.basename(args[0]) in LAUNCHERS:
+        args = args[1:]
+    return args
+
+
+def is_clang(compiler):
+    return "clang" in os.path.basename(compiler)
+
+
+def analyzer_command(entry, options, report):
+    args = strip_launchers(entry_arguments(entry))
+    compiler = args[0]
+    if not is_clang(compiler):
+        cxx = "++" in os.path.basename(compiler) or not entry["file"].endswith(".c")
+        compiler = options.clangxx if cxx else options.clang
+
+    out = [options.fiskc, "--fisk-compiler=" + compiler]
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg in DROP_WITH_ARG:
+            i += 2
+            continue
+        # -ofile is -o file; -objc* and friends are something else.
+        if arg in DROP or (arg.startswith("-o") and not arg.startswith("-ob")):
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    out += ["--analyze", "--analyzer-output", options.format, "-o", report]
+    out += options.analyzer_args
+    return out
+
+
+def report_path(entry, options):
+    source = os.path.normpath(os.path.join(entry["directory"], entry["file"]))
+    # Distinct per entry even when one file is built several ways.
+    digest = hashlib.sha1((entry["directory"] + "\0" + json.dumps(entry_arguments(entry))).encode()).hexdigest()[:10]
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(source))
+    return os.path.join(options.output, "%s-%s.%s" % (name, digest, REPORT_EXTENSIONS[options.format]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run clang --analyze over a compilation database through fiskc.")
+    parser.add_argument("-p", "--build-path", default=".", help="compile_commands.json or the directory holding it")
+    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="analyses in flight at once")
+    parser.add_argument("-o", "--output", default="analyzer-reports", help="directory for the reports")
+    parser.add_argument("--format", default="plist-multi-file", choices=sorted(REPORT_EXTENSIONS), help="report format")
+    parser.add_argument("--fiskc", default=shutil.which("fiskc") or "fiskc", help="fiskc to run")
+    parser.add_argument("--clang", default="clang", help="clang for C entries built with another compiler")
+    parser.add_argument("--clang++", dest="clangxx", default="clang++", help="clang++ for C++ entries built with another compiler")
+    parser.add_argument("--filter", help="only analyze files whose path matches this regex")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="print the commands instead of running them")
+    parser.add_argument("analyzer_args", nargs="*", help="extra arguments for every analysis, after --")
+    options = parser.parse_args()
+
+    database = options.build_path
+    if os.path.isdir(database):
+        database = os.path.join(database, "compile_commands.json")
+    try:
+        with open(database) as f:
+            entries = json.load(f)
+    except (OSError, ValueError) as err:
+        print("fisk-analyze: can't read %s: %s" % (database, err), file=sys.stderr)
+        return 1
+
+    if options.filter:
+        regex = re.compile(options.filter)
+        entries = [e for e in entries if regex.search(os.path.join(e["directory"], e["file"]))]
+
+    options.output = os.path.abspath(options.output)
+    if not options.dry_run:
+        os.makedirs(options.output, exist_ok=True)
+
+    lock = threading.Lock()
+    failures = []
+    done = [0]
+
+    def run(entry):
+        command = analyzer_command(entry, options, report_path(entry, options))
+        if options.dry_run:
+            with lock:
+                print("cd %s && %s" % (shlex.quote(entry["directory"]), shlex.join(command)))
+            return
+        proc = subprocess.run(command, cwd=entry["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with lock:
+            done[0] += 1
+            print("[%d/%d] %s" % (done[0], len(entries), entry["file"]), file=sys.stderr)
+            if proc.stdout:
+                sys.stderr.buffer.write(proc.stdout)
+                sys.stderr.flush()
+            if proc.returncode != 0:
+                failures.append(entry["file"])
+
+    with ThreadPoolExecutor(max_workers=max(1, options.jobs)) as pool:
+        for _ in pool.map(run, entries):
+            pass
+
+    if failures:
+        print("fisk-analyze: %d of %d analyses failed:" % (len(failures), len(entries)), file=sys.stderr)
+        for failure in failures:
+            print("  " + failure, file=sys.stderr)
+        return 1
+    if not options.dry_run:
+        print("fisk-analyze: reports in %s" % options.output, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
