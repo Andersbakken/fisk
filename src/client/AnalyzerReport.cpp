@@ -374,18 +374,66 @@ bool rewritePlist(const std::string &in, const LineMap &map, const std::string &
 
     static const char lineKey[] = "<key>line</key>";
     static const char executedKey[] = "<key>ExecutedLines</key>";
+    static const char offsetKey[] = "<key>issue_hash_function_offset</key>";
+    static const char locationKey[] = "<key>location</key>";
 
     std::string result;
     result.reserve(in.size());
     pos = 0;
+    // Next occurrence of each key at or after pos; refreshed only once passed,
+    // so the scan stays linear however the keys are interleaved.
+    size_t nextLine = 0, nextExecuted = 0, nextOffset = 0;
+    auto refresh = [&in, &pos](size_t *next, const char *key) {
+        if (*next != std::string::npos && *next < pos)
+            *next = in.find(key, pos);
+    };
+    nextLine = in.find(lineKey);
+    nextExecuted = in.find(executedKey);
+    nextOffset = in.find(offsetKey);
     while (pos < filesKey) {
-        const size_t nextLine = in.find(lineKey, pos);
-        const size_t nextExecuted = in.find(executedKey, pos);
-        const size_t next = std::min(nextLine, nextExecuted);
+        refresh(&nextLine, lineKey);
+        refresh(&nextExecuted, executedKey);
+        refresh(&nextOffset, offsetKey);
+        const size_t next = std::min({ nextLine, nextExecuted, nextOffset });
         if (next >= filesKey) {
             break;
         }
         result.append(in, pos, next - pos);
+
+        if (next == nextOffset) {
+            // <key>issue_hash_function_offset</key><string>N</string> is the
+            // report's line minus the line its function starts on, counted in
+            // buffer lines. Line markers inside the function (rewrite-includes
+            // adds some around conditionals) make that differ from the count in
+            // the real file, so redo it with mapped lines. The report's own
+            // location follows a little later in the same diagnostic.
+            size_t p = next + strlen(offsetKey);
+            long long offset;
+            if (!expect(in, &p, "<string>") || !readNumber(in, &p, &offset) || !expect(in, &p, "</string>")) {
+                *error = "malformed issue_hash_function_offset in plist";
+                return false;
+            }
+            long long newOffset = offset;
+            size_t l = in.find(locationKey, p);
+            long long line, col, file;
+            if (l != std::string::npos && l < filesKey) {
+                l += strlen(locationKey);
+                if (expect(in, &l, "<dict>") && expect(in, &l, lineKey) && readIntegerElement(in, &l, &line) && expect(in, &l, "<key>col</key>") &&
+                    readIntegerElement(in, &l, &col) && expect(in, &l, "<key>file</key>") && readIntegerElement(in, &l, &file) && file >= 0 &&
+                    static_cast<size_t>(file) < oldFiles.size() && isBuffer[file] && line - offset > 0) {
+                    std::string reportFile, startFile;
+                    size_t reportLine, startLine;
+                    if (map.map(static_cast<size_t>(line), &reportFile, &reportLine) &&
+                        map.map(static_cast<size_t>(line - offset), &startFile, &startLine) && reportFile == startFile) {
+                        newOffset = static_cast<long long>(reportLine) - static_cast<long long>(startLine);
+                    }
+                }
+            }
+            result += offsetKey;
+            result += "<string>" + std::to_string(newOffset) + "</string>";
+            pos = p;
+            continue;
+        }
 
         if (next == nextLine) {
             // <key>line</key><integer>L</integer>
