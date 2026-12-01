@@ -38,6 +38,8 @@ export class Compile extends EventEmitter {
             throw new Error("No compiler type specified");
         }
         const isClang = init.compilerType === "clang";
+        // clang --analyze writes a report instead of an object file.
+        const isAnalyze = init.args.includes("--analyze");
 
         let output: string | undefined;
         let outputFileName: string | undefined;
@@ -109,6 +111,7 @@ export class Compile extends EventEmitter {
                     }
                     break;
 
+                case "--analyzer-output":
                 case "--param":
                 case "-G":
                 case "-T":
@@ -179,7 +182,10 @@ export class Compile extends EventEmitter {
         // bitcode, which no ELF-level patcher can load. It also needs no help
         // for compressed debug sections or for gcc, both of which defeat a byte
         // scan over the finished object.
-        if (init.clientSourcePath && init.clientCwd) {
+        //
+        // An analyzer report has no debug info to bake paths into; the client
+        // maps its locations back to the real files itself.
+        if (init.clientSourcePath && init.clientCwd && !isAnalyze) {
             // -grecord-command-line (clang) / -frecord-gcc-switches (gcc) embed
             // our own argv verbatim into DW_AT_producer or .GCC.command.line,
             // which would leave the builder's /compiles path in there. The
@@ -282,7 +288,8 @@ export class Compile extends EventEmitter {
 
         if (!hasDashO) {
             const suffix = path.extname(sourcePath);
-            outputFileName = output = sourcePath.substring(0, sourcePath.length - suffix.length) + ".o";
+            outputFileName = output =
+                sourcePath.substring(0, sourcePath.length - suffix.length) + (isAnalyze ? ".plist" : ".o");
             init.args.push("-o", outputFileName);
         }
 
