@@ -9,6 +9,7 @@
 #include <sys/prctl.h>
 #endif
 
+#include "AnalyzerReport.h"
 #include "BuilderWebSocket.h"
 #include "Client.h"
 #include "CompilerArgs.h"
@@ -26,6 +27,25 @@ static unsigned long long preprocessedSlotDuration = 0;
 extern "C" const char *npm_version;
 static std::string schedulerUrl();
 static int clientVerify();
+
+// A remote clang --analyze report points into the preprocessed buffer the
+// builder analyzed; map it back to the real files before anyone reads it.
+static bool fixAnalyzerReport()
+{
+    const Client::Data &data = Client::data();
+    if (!(data.compilerArgs->flags & CompilerArgs::Analyze) || data.exitCode != 0 || data.preprocessed->lineMap.empty()) {
+        return true;
+    }
+    std::string basename;
+    Client::parsePath(data.compilerArgs->sourceFile(), &basename, nullptr);
+    std::string error;
+    const std::string output = data.compilerArgs->output();
+    if (!AnalyzerReport::rewriteFile(output, data.compilerArgs->analyzerOutput, data.preprocessed->lineMap, basename, Client::cwd(), &error)) {
+        WARN("Failed to fix up analyzer report %s: %s", output.c_str(), error.c_str());
+        return false;
+    }
+    return true;
+}
 
 static int clampToInt(unsigned long long value)
 {
@@ -756,6 +776,9 @@ int main(int argc, char **argv)
                 data.watchdog->transition(Watchdog::Finished);
                 data.watchdog->stop();
                 closeSchedulerConnection("cachehit");
+                if (!fixAnalyzerReport()) {
+                    runLocal("analyzer report");
+                }
 
                 Client::writeStatistics();
                 return data.exitCode;
@@ -821,6 +844,9 @@ int main(int argc, char **argv)
     data.watchdog->transition(Watchdog::Finished);
     data.watchdog->stop();
     closeSchedulerConnection("builderd");
+    if (!fixAnalyzerReport()) {
+        runLocal("analyzer report");
+    }
 
     Client::writeStatistics();
     return data.exitCode;

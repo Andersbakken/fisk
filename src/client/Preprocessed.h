@@ -1,6 +1,7 @@
 #ifndef PREPROCESSED_H
 #define PREPROCESSED_H
 
+#include "AnalyzerReport.h"
 #include "Select.h"
 #include <condition_variable>
 #include <mutex>
@@ -23,6 +24,10 @@ public:
     int exitStatus { -1 };
     unsigned long long duration { 0 };
     unsigned long long slotDuration { 0 };
+    // For clang --analyze: where each line of stdOut came from, so the report
+    // the builder sends back can be pointed at the real files. Taken before
+    // stdOut is compressed or dropped after upload.
+    AnalyzerReport::LineMap lineMap;
 
     static std::unique_ptr<Preprocessed> create(const std::string &compiler, const std::shared_ptr<CompilerArgs> &args, Select *select,
                                                 DaemonSocket *daemonSocket);

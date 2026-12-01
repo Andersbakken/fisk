@@ -48,6 +48,7 @@ include_directories(${OPENSSL_INCLUDE_DIR} ${ZLIB_INCLUDE_DIRS})
 add_executable(fiskc
     ${CMAKE_BINARY_DIR}/src/client/create-fisk-env.c
     ${CMAKE_BINARY_DIR}/src/client/npm-version.c
+    AnalyzerReport.cpp
     Client.cpp
     CompilerArgs.cpp
     Config.cpp

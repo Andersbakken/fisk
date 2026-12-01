@@ -119,6 +119,9 @@ std::unique_ptr<Preprocessed> Preprocessed::create(const std::string &compiler,
                 if (Config::objectCache || Config::dumpSha1) {
                     Client::data().sha1Update(ptr->stdOut.data(), ptr->stdOut.size());
                 }
+                if (args->flags & CompilerArgs::Analyze && ptr->exitStatus == 0) {
+                    ptr->lineMap = AnalyzerReport::LineMap::create(ptr->stdOut.data(), ptr->stdOut.size());
+                }
                 if (Config::compress) {
                     ptr->stdOut = std::move(compressed);
                 }
