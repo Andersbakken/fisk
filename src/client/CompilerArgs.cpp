@@ -902,9 +902,6 @@ std::string CompilerArgs::preprocessCommandLine(const std::string &compiler) con
     } else {
         ret += " '-fdirectives-only'";
     }
-    if (!Config::discardComments) {
-        ret += " '-C'";
-    }
     return ret;
 }
 

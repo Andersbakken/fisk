@@ -351,7 +351,6 @@ extern Getter<std::string> logLevel;
 extern Getter<bool> logTimePrefix;
 extern Getter<bool> verbose;
 extern Getter<bool> debug;
-extern Getter<bool> discardComments;
 extern Getter<unsigned long long> delay;
 extern Getter<bool> compress;
 } // namespace Config
