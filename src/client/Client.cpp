@@ -911,6 +911,143 @@ std::string Client::uncolor(std::string str)
     return str;
 }
 
+// Split one line of clang's -### output into arguments. The driver prints every
+// argument in double quotes with \, " and $ escaped by a backslash.
+static std::vector<std::string> splitDriverLine(const std::string &line)
+{
+    std::vector<std::string> ret;
+    size_t i = 0;
+    const size_t size = line.size();
+    while (i < size) {
+        while (i < size && (line[i] == ' ' || line[i] == '\t'))
+            ++i;
+        if (i == size)
+            break;
+        std::string arg;
+        if (line[i] == '"') {
+            ++i;
+            while (i < size && line[i] != '"') {
+                if (line[i] == '\\' && i + 1 < size)
+                    ++i;
+                arg += line[i++];
+            }
+            ++i; // closing quote
+        } else {
+            while (i < size && line[i] != ' ' && line[i] != '\t')
+                arg += line[i++];
+        }
+        ret.push_back(std::move(arg));
+    }
+    return ret;
+}
+
+bool Client::parseCrossCompileArguments(const std::string &driverOutput, std::vector<std::string> *args, std::string *error)
+{
+    std::vector<std::string> job;
+    size_t start = 0;
+    while (start < driverOutput.size()) {
+        size_t end = driverOutput.find('\n', start);
+        if (end == std::string::npos)
+            end = driverOutput.size();
+        std::vector<std::string> line = splitDriverLine(driverOutput.substr(start, end - start));
+        start = end + 1;
+        if (line.size() < 2 || (line[1] != "-cc1" && line[1] != "-cc1as"))
+            continue;
+        if (!job.empty()) {
+            // Offloading (CUDA, HIP, OpenMP) compiles for several targets in one
+            // go. One --target cannot describe that.
+            *error = "the driver runs more than one compile job";
+            return false;
+        }
+        job = std::move(line);
+    }
+    if (job.empty()) {
+        *error = "no compile job in the driver's -### output";
+        return false;
+    }
+
+    std::string triple, linkerVersion, sdkVersion, sysroot;
+    for (size_t i = 2; i < job.size(); ++i) {
+        const std::string &arg = job[i];
+        if (arg == "-triple" && i + 1 < job.size()) {
+            triple = job[++i];
+        } else if (arg == "-target-linker-version" && i + 1 < job.size()) {
+            linkerVersion = job[++i];
+        } else if (arg == "-isysroot" && i + 1 < job.size()) {
+            sysroot = job[++i];
+        } else if (!arg.compare(0, 20, "-target-sdk-version=")) {
+            sdkVersion = arg.substr(20);
+        }
+    }
+    if (triple.empty()) {
+        *error = "no -triple in the driver's compile job";
+        return false;
+    }
+
+    args->clear();
+    args->push_back("--target=" + triple);
+    // Only Darwin toolchains pass these. The linker version steers code
+    // generation (objc_msgSend stubs), the SDK version ends up in the object's
+    // LC_BUILD_VERSION. Locally they come from the host linker and the SDK, and
+    // the builder has neither.
+    if (!linkerVersion.empty())
+        args->push_back("-mlinker-version=" + linkerVersion);
+    if (!sdkVersion.empty()) {
+        // There is no driver spelling for this; the driver only ever reads it
+        // out of the SDK.
+        args->push_back("-Xclang");
+        args->push_back("-target-sdk-version=" + sdkVersion);
+    }
+    // The builder strips -isysroot, which is right for preprocessing but the
+    // sysroot also lands in the debug info (DW_AT_LLVM_sysroot, which LLDB uses
+    // to find the SDK). Handing it to cc1 directly restores that without the
+    // driver going looking for a directory the builder does not have. The
+    // source is already preprocessed, so nothing gets searched in it.
+    if (!sysroot.empty()) {
+        args->push_back("-Xclang");
+        args->push_back("-isysroot");
+        args->push_back("-Xclang");
+        args->push_back(sysroot);
+    }
+    return true;
+}
+
+bool Client::crossCompileArguments(std::vector<std::string> *args, std::string *error)
+{
+    const Client::Data &data = Client::data();
+    // The command line we would exec locally, so the driver resolves the target
+    // from exactly what the user asked for: -target, -arch, -m*-version-min,
+    // -isysroot, SDKROOT, MACOSX_DEPLOYMENT_TARGET and any config file.
+    std::vector<std::string> argv;
+    argv.reserve(data.argc + 1);
+    argv.push_back(data.compiler);
+    for (int i = 1; i < data.argc; ++i) {
+        argv.push_back(data.argv[i]);
+    }
+    argv.push_back("-###");
+
+    std::string output;
+    TinyProcessLib::Process proc(
+        argv,
+        std::string(),
+        [&output](const char *bytes, size_t n) {
+        output.append(bytes, n);
+    },
+        [&output](const char *bytes, size_t n) {
+        output.append(bytes, n);
+    });
+    const int exitStatus = proc.get_exit_status();
+    if (exitStatus) {
+        *error = Client::format("%s -### exited with %d: %s", data.compiler.c_str(), exitStatus, output.c_str());
+        return false;
+    }
+    if (!parseCrossCompileArguments(output, args, error)) {
+        VERBOSE("Driver output:\n%s", output.c_str());
+        return false;
+    }
+    return true;
+}
+
 static nlohmann::json compilerInfoJSON(const Client::CompilerInfo &compilerInfo)
 {
     return {

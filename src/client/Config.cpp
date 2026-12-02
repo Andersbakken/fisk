@@ -83,6 +83,13 @@ Getter<bool> objectCache("object-cache",
                          "configured with --object-cache and the builders to have --object-cache-size",
                          true);
 Getter<std::string> objectCacheTag("object-cache-tag", "Additional tag that gets sha1'ed into the cache key");
+Getter<bool> crossCompile("cross-compile",
+                          "Allow compiling clang jobs on builders that run the same clang built for another host (e.g. Linux "
+                          "builders for a mac). fiskc then pins the exact target itself",
+                          true);
+Getter<bool> dumpCrossCompileArgs("dump-cross-compile-args",
+                                  "Only print the arguments fiskc would add to compile this on a builder for another host",
+                                  false);
 Getter<bool> storePreprocessedDataOnError("store-preprocessed-data-on-error", "Set to true to store the preprocessed data on errors",
                                           false);
 Getter<bool> watchdog("watchdog", "Whether watchdog is enabled", true);
@@ -103,7 +110,7 @@ Getter<unsigned long long> websocketConnectBackoff("websocket-connect-backoff",
                                                    500);
 Getter<unsigned long long> websocketHandshakeTimeout("websocket-handshake-timeout",
                                                      "Max ms to wait for the TCP connect and websocket handshake to complete before retrying or falling back to a local compile (0 disables)",
-                                                     1500);
+                                                     3000);
 Getter<unsigned long long> acquiredBuilderTimeout("acquire-builder-timeout", "Set acquired builder watchdog timeout", 7500);
 Getter<unsigned long long> builderConnectTimeout("builder-connect-timeout", "Set builder connect watchdog timeout", 7500);
 Getter<unsigned long long> preprocessTimeout("preprocess-timeout", "Set preprocess watchdog timeout", 10 * 60000);
@@ -195,6 +202,14 @@ bool Config::init(int &argc, char **&argv)
         return false;
     if (!load("/etc/xdg/fisk/client.conf", jsons))
         return false;
+#ifdef FISK_SYSCONFDIR
+    // Set at build time by installs that cannot write to /etc, such as
+    // Homebrew, which keeps configuration in $(brew --prefix)/etc.
+    if (!load(FISK_SYSCONFDIR "/fisk/client.conf.override", jsons))
+        return false;
+    if (!load(FISK_SYSCONFDIR "/fisk/client.conf", jsons))
+        return false;
+#endif
 
     std::map<std::string, std::string> commandLine, environmentVariables;
     int i = 1;

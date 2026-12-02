@@ -17,5 +17,6 @@
         "lib": ["es6"],
         "baseUrl": ".",
         "outDir": "dist/"
-    }
+    },
+    "include": ["src/**/*"]
 }

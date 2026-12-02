@@ -10,6 +10,13 @@ const reconnectBaseMs = 500;
 const reconnectMaxMs = 10000;
 const pingIntervalMs = 30000;
 const pongTimeoutMs = 90000;
+// Covers the TCP connect as well as the upgrade. Without it a connect whose SYNs
+// are dropped -- typical right after a laptop wakes up, before its network or
+// VPN is back -- waits out the OS connect timeout (75s on macOS, longer on
+// Linux, and sleeping again stops that clock too) before the reconnect loop
+// gets another go. The ping watchdog only runs once we are connected, so
+// nothing else would notice.
+const handshakeTimeoutMs = 10000;
 // Requests are a few hundred bytes, so anything queued beyond this means the
 // scheduler has stopped reading. Refusing new requests then makes fiskc compile
 // locally right away instead of waiting out its watchdog on a socket that is
@@ -65,6 +72,7 @@ export class SchedulerConnection extends EventEmitter {
         }
         const url = `${this.url}/daemon`;
         const ws = new WebSocket(url, {
+            handshakeTimeout: handshakeTimeoutMs,
             headers: {
                 "x-fisk-config-version": String(this.configVersion),
                 "x-fisk-npm-version": this.npmVersion,

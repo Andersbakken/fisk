@@ -22,6 +22,7 @@ void SchedulerWebSocket::onMessage(MessageType type, const void *bytes, size_t l
     jobId = response.jobId;
     environment = std::move(response.environment);
     extraArguments = std::move(response.extraArguments);
+    crossCompile = response.crossCompile;
     if (!response.error.empty()) {
         Client::data().watchdog->stop();
         setError(response.error);

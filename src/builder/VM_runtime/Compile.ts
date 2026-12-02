@@ -134,8 +134,11 @@ export class Compile extends EventEmitter {
                     break;
 
                 default:
+                    // clang keeps -mlinker-version: for Darwin targets it decides
+                    // codegen (objc_msgSend selector stubs, for one), and every
+                    // other target silently ignores it. gcc does not know it.
                     if (
-                        init.args[i].startsWith("-mlinker-version=") ||
+                        (!isClang && init.args[i].startsWith("-mlinker-version=")) ||
                         init.args[i].startsWith("-stdlib=") ||
                         init.args[i].startsWith("-I") ||
                         init.args[i].startsWith("-F") ||

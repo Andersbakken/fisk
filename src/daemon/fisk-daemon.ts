@@ -312,7 +312,8 @@ server.on("compile", (compile) => {
                 hostname: str("hostname"),
                 builder: str("builder"),
                 labels: str("labels"),
-                npmVersion: str("npmVersion")
+                npmVersion: str("npmVersion"),
+                crossCompile: str("crossCompile")
             },
             (update: SchedulerJobUpdate) => {
                 respond(update, connection.objectCache);

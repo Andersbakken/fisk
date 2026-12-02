@@ -47,6 +47,8 @@ void SchedulerResponse::apply(const nlohmann::json &msg)
                 extraArguments.push_back(jstring(arg));
             }
         }
+        const auto crossIt = msg.find("crossCompile");
+        crossCompile = crossIt != msg.end() && crossIt->is_boolean() && crossIt->get<bool>();
         data.builderPort = static_cast<unsigned short>(msg.value("port", 0));
         jobId = msg.value("id", -1);
         if (data.builderIp.empty() && data.builderHostname.empty()) {
@@ -55,7 +57,7 @@ void SchedulerResponse::apply(const nlohmann::json &msg)
                  data.hash.c_str(),
                  data.compilerArgs ? data.compilerArgs->sourceFile().c_str() : "unknown");
         } else if (!environment.empty() && environment != data.hash) {
-            WARN("Scheduler assigned alternate environment %s (requested: %s) on builder %s:%d", environment.c_str(), data.hash.c_str(), data.builderHostname.empty() ? data.builderIp.c_str() : data.builderHostname.c_str(), data.builderPort);
+            WARN("Scheduler assigned alternate environment %s (requested: %s%s) on builder %s:%d", environment.c_str(), data.hash.c_str(), crossCompile ? ", cross compiling" : "", data.builderHostname.empty() ? data.builderIp.c_str() : data.builderHostname.c_str(), data.builderPort);
         }
         DEBUG("Got builder %s:%d", data.builderIp.c_str(), data.builderPort);
         done = true;

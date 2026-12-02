@@ -11,6 +11,10 @@ export class Compile extends Client {
     // that host. Such a client reconnects directly to upload instead.
     canUploadEnvironment: boolean = true;
 
+    // The client can pin its compile target itself, so it may be handed a
+    // builder running the same compiler built for another host.
+    crossCompile: boolean = false;
+
     constructor(
         ws: ClientSocket,
         ip: string,

@@ -20,6 +20,7 @@ public:
     int jobId { 0 };
     std::string environment;
     std::vector<std::string> extraArguments;
+    bool crossCompile { false };
 };
 
 #endif /* SCHEDULERWEBSOCKET_H */

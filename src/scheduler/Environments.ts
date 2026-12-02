@@ -2,6 +2,7 @@ import { Environment } from "./Environment";
 import { EnvironmentInfoVersion, isCompilerInfo } from "../common/CompilerInfo";
 import { File } from "./File";
 import { Links } from "./Links";
+import { crossIdentity } from "./crossIdentity";
 import { untarFile } from "./untarFile";
 import assert from "assert";
 import fs from "fs-extra";
@@ -190,6 +191,33 @@ export class Environments {
             return compatible.concat(data.targetHashes);
         }
         return compatible;
+    }
+
+    // Environments holding the same compiler as srcHash, built for a different
+    // host (see crossIdentity). Using one means the client has to pin the target
+    // on the command line, so only clients that know how to are offered these.
+    // Exact and linked environments are never listed: they need no help.
+    crossCompatibleEnvironments(srcHash: string): string[] {
+        const src = this._data[srcHash];
+        if (!src) {
+            return [];
+        }
+        const identity = crossIdentity(src.compilerInfo, src.info);
+        if (!identity) {
+            return [];
+        }
+        const links = this._links[srcHash];
+        const ret: string[] = [];
+        for (const hash in this._data) {
+            if (hash === srcHash || (links && links.contains(hash))) {
+                continue;
+            }
+            const env = this._data[hash];
+            if (crossIdentity(env.compilerInfo, env.info) === identity) {
+                ret.push(hash);
+            }
+        }
+        return ret;
     }
 
     extraArgs(srcHash: string, targetHash: string): string[] {
