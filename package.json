@@ -78,5 +78,8 @@
         "rollup-plugin-hashbang": "^3.0.0",
         "rollup-plugin-typescript2": "^0.37.0",
         "run-p": "^0.0.0"
+    },
+    "allowScripts": {
+        "@andersbakken/fisk-native@25.0.0": true
     }
 }
