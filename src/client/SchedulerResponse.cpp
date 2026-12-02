@@ -47,7 +47,7 @@ void SchedulerResponse::apply(const nlohmann::json &msg)
                 extraArguments.push_back(jstring(arg));
             }
         }
-        data.builderPort = msg.value("port", 0);
+        data.builderPort = static_cast<unsigned short>(msg.value("port", 0));
         jobId = msg.value("id", -1);
         if (data.builderIp.empty() && data.builderHostname.empty()) {
             WARN("Scheduler returned no builder for environment %s (source: %s). "

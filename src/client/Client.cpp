@@ -771,18 +771,18 @@ std::string Client::realpath(const std::string &path)
 std::string Client::cwd()
 {
     char buf[PATH_MAX];
-    const char *ret = getcwd(buf, sizeof(buf));
-    const std::string physical = ret ? std::string(ret) : std::string();
+    const char *cwd = getcwd(buf, sizeof(buf));
+    std::string ret = cwd ? std::string(cwd) : std::string();
 
     const char *pwd = getenv("PWD");
-    if (pwd && pwd[0] == '/' && physical != pwd) {
+    if (pwd && pwd[0] == '/' && ret != pwd) {
         struct stat pwdStat, dotStat;
         if (!stat(pwd, &pwdStat) && !stat(".", &dotStat) && pwdStat.st_dev == dotStat.st_dev && pwdStat.st_ino == dotStat.st_ino) {
-            DEBUG("Using logical cwd %s instead of %s", pwd, physical.c_str());
-            return pwd;
+            DEBUG("Using logical cwd %s instead of %s", pwd, ret.c_str());
+            ret = pwd;
         }
     }
-    return physical;
+    return ret;
 }
 
 bool Client::uncompressToFile(const std::string &fileName, FILE *f, const void *bytes, size_t len)

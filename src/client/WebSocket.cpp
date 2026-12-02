@@ -181,7 +181,7 @@ bool WebSocket::connect(const std::string &url,
                   mHost.c_str(),
                   mFD,
                   iface.c_str());
-            if (setsockopt(mFD, SOL_SOCKET, SO_BINDTODEVICE, iface.c_str(), iface.size()) != 0) {
+            if (setsockopt(mFD, SOL_SOCKET, SO_BINDTODEVICE, iface.c_str(), static_cast<socklen_t>(iface.size())) != 0) {
                 ERROR("Failed to bind socket %s (%d) %d %s for interface %s",
                       mHost.c_str(),
                       mFD,

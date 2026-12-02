@@ -541,7 +541,7 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
 
         {
             if (const OptionArg *opt = lookupOption(arg)) {
-                uint32_t count = opt->args;
+                size_t count = opt->args;
                 if (opt->flags & RequiredArgOnClangOnly) {
                     if (!isProbablyClang()) {
                         count = 0;
