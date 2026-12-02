@@ -26,7 +26,7 @@ import type { DaemonConnection } from "./DaemonConnection";
 import type { EnvironmentsMessage } from "../common/EnvironmentsMessage";
 import type { File } from "./File";
 import type { JobFinishedMessage } from "./JobFinishedMessage";
-import type { JobMonitorMessage } from "../common/JobMonitorMessage";
+import type { JobMonitorMessage, JobReleasedMessage } from "../common/JobMonitorMessage";
 import type { JobScheduledMessage } from "./JobScheduledMessage";
 import type { JobStartedMessage } from "./JobStartedMessage";
 import type { MonitorMessage } from "./MonitorMessage";
@@ -246,6 +246,7 @@ function jobStartedOrScheduled(
             },
             sourcePath: job.sourcePath,
             builder: {
+                id: job.builder.id,
                 hostname: job.builder.hostname,
                 ip: job.builder.ip,
                 name: job.builder.name,
@@ -254,6 +255,9 @@ function jobStartedOrScheduled(
             },
             id: job.id
         };
+        if (type === "jobScheduled") {
+            info.objectCache = Boolean(job.objectCache);
+        }
 
         if (monitorsLog) {
             console.log("send to monitors", info);
@@ -279,6 +283,7 @@ function cacheHit(builder: Builder, message: CacheHitMessage): void {
             },
             sourcePath: message.sourcePath,
             builder: {
+                id: builder.id,
                 ip: builder.ip,
                 name: builder.name,
                 port: builder.port,
@@ -341,6 +346,7 @@ function builderToMonitorInfo(
 ): BuilderAddedMessage | BuilderRemovedMessage {
     return {
         type: type,
+        id: builder.id,
         ip: builder.ip,
         name: builder.name,
         hostname: builder.hostname,
@@ -959,7 +965,11 @@ server.on("builder", (builder: Builder) => {
 
     builder.on("jobStarted", (job) => {
         ++jobsStarted;
-        jobStartedOrScheduled("jobStarted", job);
+        // The builder reports its ip from a request header that may be missing.
+        jobStartedOrScheduled("jobStarted", {
+            ...job,
+            builder: { ...job.builder, id: builder.id, ip: job.builder.ip || builder.ip }
+        });
     });
     builder.on("jobFinished", (job) => {
         jobFinished(builder, job);
@@ -1126,9 +1136,27 @@ type JobResult =
 
 // Undoes what a successful scheduleJob() reserved. The compile event handler
 // releases each reservation once when its connection closes or reports an error.
-function releaseJob(builder: Builder): void {
+function releaseJob(builder: Builder, id: number, reason: string): void {
     --builder.activeClients;
     --activeJobs;
+    if (monitors.length) {
+        const info: JobReleasedMessage = { type: "jobReleased", id, reason };
+        if (monitorsLog) {
+            console.log("send to monitors", info);
+        }
+        monitors.forEach((monitor) => {
+            monitor.send(info);
+        });
+    }
+}
+
+// Close reasons come through as a Buffer from ws and as a string from daemon jobs.
+function closeReason(event: unknown): string {
+    const reason = (event as { reason?: unknown } | undefined)?.reason;
+    if (reason === undefined || reason === null) {
+        return "";
+    }
+    return String(reason).substring(0, 64);
 }
 
 // The scheduling decision, independent of how the request arrived. A fiskc
@@ -1297,6 +1325,7 @@ function scheduleJob(req: JobRequest, requestUpload: () => boolean): JobResult {
             labels: req.labels
         },
         builder: {
+            id: builder.id,
             name: builder.name,
             hostname: builder.hostname,
             ip: builder.ip,
@@ -1304,7 +1333,8 @@ function scheduleJob(req: JobRequest, requestUpload: () => boolean): JobResult {
             port: builder.port
         },
         id: id,
-        sourcePath: req.sourcePath
+        sourcePath: req.sourcePath,
+        objectCache: foundInCache
     });
     ++jobsScheduled;
     return { kind: "builder", builder, data };
@@ -1355,18 +1385,19 @@ server.on("compile", (compile: Compile) => {
     compile.send("builder", result.data);
 
     let builder: undefined | Builder = result.builder;
+    const id = result.data.id as number;
     compile.on("error", (msg) => {
         if (builder) {
-            releaseJob(builder);
+            releaseJob(builder, id, "error");
             builder = undefined;
         }
         console.error(`compile error '${msg}' from ${compile.ip}`);
     });
-    compile.on("close", () => {
+    compile.on("close", (event: unknown) => {
         // console.log("Client disappeared");
         compile.removeAllListeners();
         if (builder) {
-            releaseJob(builder);
+            releaseJob(builder, id, closeReason(event));
             builder = undefined;
         }
     });

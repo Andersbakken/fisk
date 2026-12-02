@@ -7,6 +7,7 @@ export interface JobScheduledMessage {
         labels?: string[];
     };
     builder: {
+        id?: number;
         name: string;
         hostname: string;
         ip: string;
@@ -16,4 +17,5 @@ export interface JobScheduledMessage {
     };
     id: number;
     sourcePath: string;
+    objectCache?: boolean;
 }

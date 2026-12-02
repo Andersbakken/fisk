@@ -3,7 +3,12 @@ import type { ClientSocket } from "./Client";
 import type { Options } from "@jhanssen/options";
 
 
+let nextBuilderId = 0;
+
 export class Builder extends Client {
+    // Unique per connection. Several builders can share an ip:port (e.g. behind
+    // NAT), so this is the only thing monitors can tell them apart by.
+    readonly id: number;
     jobsPerformed: number;
     totalCompileSpeed: number;
     totalUploadSpeed: number;
@@ -17,6 +22,7 @@ export class Builder extends Client {
 
     constructor(ws: ClientSocket, ip: string, option?: Options) {
         super(ClientType.Builder, ws, ip, option);
+        this.id = ++nextBuilderId;
         this.jobsPerformed = 0;
         this.totalCompileSpeed = 0;
         this.totalUploadSpeed = 0;

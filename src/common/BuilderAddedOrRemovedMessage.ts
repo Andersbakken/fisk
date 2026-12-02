@@ -1,4 +1,5 @@
 export interface BuilderAddedOrRemovedBase {
+    id: number;
     ip: string;
     name: string;
     hostname: string;
