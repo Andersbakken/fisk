@@ -141,7 +141,8 @@ static nlohmann::json builderRequest(const std::map<std::string, std::string> &h
         { "user", "x-fisk-user" },
         { "hostname", "x-fisk-client-hostname" },
         { "builder", "x-fisk-builder" },
-        { "labels", "x-fisk-builder-labels" }
+        { "labels", "x-fisk-builder-labels" },
+        { "crossCompile", "x-fisk-cross-compile" }
     };
     for (const auto &pair : optional) {
         const std::string value = header(pair.second);
@@ -284,6 +285,20 @@ int main(int argc, char **argv)
         }
 
         DEBUG("Resolved compiler %s (%s) to \"%s\" \"%s\" \"%s\")", data.argv[0], preresolved.c_str(), data.compiler.c_str(), data.resolvedCompiler.c_str(), data.builderCompiler.c_str());
+    }
+
+    if (Config::dumpCrossCompileArgs) {
+        data.watchdog->stop();
+        std::vector<std::string> crossArgs;
+        std::string error;
+        if (!Client::crossCompileArguments(&crossArgs, &error)) {
+            ERROR("Can't cross compile this: %s", error.c_str());
+            return 1;
+        }
+        for (const std::string &arg : crossArgs) {
+            printf("%s\n", arg.c_str());
+        }
+        return 0;
     }
     DaemonSocket daemonSocket;
     if (!daemonSocket.connect()) {
@@ -442,6 +457,9 @@ int main(int argc, char **argv)
 
     headers["x-fisk-environments"] = data.hash;
     headers["x-fisk-sourcefile"] = data.compilerArgs->sourceFile();
+    if (Config::crossCompile && info.type == Client::CompilerType::Clang) {
+        headers["x-fisk-cross-compile"] = "true";
+    }
     headers["x-fisk-client-name"] = Config::name;
     headers["x-fisk-config-version"] = std::to_string(Config::Version);
     headers["x-fisk-npm-version"] = npm_version;
@@ -585,6 +603,7 @@ int main(int argc, char **argv)
         schedulerResponse.jobId = schedulerWebsocket->jobId;
         schedulerResponse.environment = schedulerWebsocket->environment;
         schedulerResponse.extraArguments = schedulerWebsocket->extraArguments;
+        schedulerResponse.crossCompile = schedulerWebsocket->crossCompile;
         objectCache = schedulerWebsocket->handshakeResponseHeader("x-fisk-object-cache") == "true";
     }
 
@@ -638,6 +657,26 @@ int main(int argc, char **argv)
              data.hash.c_str(),
              data.compilerArgs ? data.compilerArgs->sourceFile().c_str() : "unknown");
         runLocal("no builder");
+    }
+
+    // Before connecting to the builder: if we can't tell it what to target, the
+    // connection would be wasted.
+    std::vector<std::string> crossCompileArgs;
+    if (schedulerResponse.crossCompile) {
+        std::string error;
+        if (!Client::crossCompileArguments(&crossCompileArgs, &error)) {
+            WARN("Have to run locally because we can't determine our exact target for a cross compile: %s", error.c_str());
+            closeSchedulerConnection("cross compile target");
+            runLocal("cross compile target");
+        }
+        if (Log::minLogLevel <= Log::Debug) {
+            std::string joined;
+            for (const std::string &arg : crossCompileArgs) {
+                joined += ' ';
+                joined += arg;
+            }
+            DEBUG("Cross compiling on %s with%s", schedulerResponse.environment.c_str(), joined.c_str());
+        }
     }
 
     // usleep(1000 * 1000 * 16);
@@ -707,6 +746,11 @@ int main(int argc, char **argv)
             args.push_back(std::move(arg));
         }
         schedulerResponse.extraArguments.clear(); // since we moved it out
+    }
+    // Last, so the pinned target wins over whatever the command line said; it
+    // was derived from it anyway.
+    for (std::string &arg : crossCompileArgs) {
+        args.push_back(std::move(arg));
     }
 
     const bool wait = builderWebSocket->handshakeResponseHeader("x-fisk-wait") == "true";

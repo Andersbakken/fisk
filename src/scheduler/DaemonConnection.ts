@@ -15,6 +15,7 @@ export interface DaemonJobRequest {
     builder?: string;
     labels?: string[];
     npmVersion?: string;
+    crossCompile?: boolean;
 }
 
 function decode(message: string): unknown {
@@ -68,6 +69,7 @@ export class DaemonConnection extends Client {
         if (request.labels?.length) {
             compile.labels = request.labels;
         }
+        compile.crossCompile = request.crossCompile === true;
         this.jobs.set(request.id, compile);
         return compile;
     }

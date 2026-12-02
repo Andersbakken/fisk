@@ -347,6 +347,19 @@ struct CompilerInfo
     } version;
 };
 
+// The arguments that make a builder running this same compiler, built for some
+// other host, generate exactly the code the local compiler would: the target
+// triple the driver settles on (with the deployment target baked in, and -arch
+// applied), plus the Darwin linker and SDK versions, which the builder cannot
+// derive itself because it never sees the SDK or the host linker. Obtained by
+// asking the local driver what it would do (-###).
+//
+// Returns false, with *error set, when that cannot be determined; compile
+// locally then rather than risk an object for the wrong target.
+bool crossCompileArguments(std::vector<std::string> *args, std::string *error);
+// The parsing half of crossCompileArguments, given the driver's -### output.
+bool parseCrossCompileArguments(const std::string &driverOutput, std::vector<std::string> *args, std::string *error);
+
 bool uploadEnvironment(SchedulerWebSocket *schedulerWebSocket, const std::string &tarball, const CompilerInfo &compilerInfo);
 std::string prepareEnvironmentForUpload(std::string *dir, const CompilerInfo &compilerInfo);
 bool isAtty();

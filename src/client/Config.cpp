@@ -83,6 +83,13 @@ Getter<bool> objectCache("object-cache",
                          "configured with --object-cache and the builders to have --object-cache-size",
                          true);
 Getter<std::string> objectCacheTag("object-cache-tag", "Additional tag that gets sha1'ed into the cache key");
+Getter<bool> crossCompile("cross-compile",
+                          "Allow compiling clang jobs on builders that run the same clang built for another host (e.g. Linux "
+                          "builders for a mac). fiskc then pins the exact target itself",
+                          true);
+Getter<bool> dumpCrossCompileArgs("dump-cross-compile-args",
+                                  "Only print the arguments fiskc would add to compile this on a builder for another host",
+                                  false);
 Getter<bool> storePreprocessedDataOnError("store-preprocessed-data-on-error", "Set to true to store the preprocessed data on errors",
                                           false);
 Getter<bool> watchdog("watchdog", "Whether watchdog is enabled", true);

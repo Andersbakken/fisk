@@ -219,6 +219,7 @@ export class Server extends EventEmitter {
         if (clientHostname) {
             client.hostname = clientHostname;
         }
+        client.crossCompile = header(req, "x-fisk-cross-compile") === "true";
         this.emit("compile", client);
         const remaining: { bytes?: number; type?: string } = {};
         ws.on("pong", () => {
@@ -519,7 +520,8 @@ export class Server extends EventEmitter {
                         hostname: typeof json.hostname === "string" ? json.hostname : undefined,
                         builder: typeof json.builder === "string" ? json.builder : undefined,
                         labels,
-                        npmVersion: typeof json.npmVersion === "string" ? json.npmVersion : undefined
+                        npmVersion: typeof json.npmVersion === "string" ? json.npmVersion : undefined,
+                        crossCompile: json.crossCompile === "true"
                     });
                     if (!compile) {
                         connection.send({ type: "jobMessage", id, message: { error: `Duplicate job id ${id}` } });

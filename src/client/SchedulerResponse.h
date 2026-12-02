@@ -16,6 +16,9 @@ struct SchedulerResponse
     int jobId { 0 };
     std::string environment;
     std::vector<std::string> extraArguments;
+    // The builder runs our compiler built for another host; we have to pin the
+    // target ourselves (see Client::crossCompileArguments).
+    bool crossCompile { false };
     // Non-empty means we cannot compile remotely for this translation unit.
     std::string error;
 

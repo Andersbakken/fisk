@@ -1126,10 +1126,13 @@ interface JobRequest {
     sha1?: string;
     builder?: string;
     labels?: string[];
+    // The client can pin its target itself, so it may be sent to a builder that
+    // runs the same compiler built for another host.
+    crossCompile?: boolean;
 }
 
 type JobResult =
-    | { kind: "builder"; builder: Builder; data: Record<string, string | string[] | undefined | number> }
+    | { kind: "builder"; builder: Builder; data: Record<string, string | string[] | undefined | number | boolean> }
     | { kind: "needsEnvironment" }
     | { kind: "noBuilder"; reason: string }
     | { kind: "versionMismatch" };
@@ -1209,45 +1212,26 @@ function scheduleJob(req: JobRequest, requestUpload: () => boolean): JobResult {
         return true;
     };
 
-    if (objectCache && req.sha1) {
-        const data = objectCache.get(req.sha1);
-        if (data) {
-            data.nodes.forEach((s) => {
-                if (!filterBuilder(s)) {
-                    return;
-                }
-                let candidateEnv: string | undefined;
-                for (let i = 0; i < usableEnvs.length; ++i) {
-                    if (usableEnvs[i] in s.environments) {
-                        candidateEnv = usableEnvs[i];
-                        break;
+    // Picks the best builder that has one of envs, preferring builders whose
+    // object cache already holds this job's output.
+    const pickBuilder = (envs: string[]): void => {
+        if (objectCache && req.sha1) {
+            const data = objectCache.get(req.sha1);
+            if (data) {
+                data.nodes.forEach((s) => {
+                    if (!filterBuilder(s)) {
+                        return;
                     }
-                }
-                if (!candidateEnv) {
-                    return;
-                }
-                const builderScore = score(s);
-                if (
-                    !builder ||
-                    builderScore > bestScore ||
-                    (builderScore === bestScore && s.lastJob < builder.lastJob)
-                ) {
-                    bestScore = builderScore;
-                    builder = s;
-                    foundInCache = true;
-                    env = candidateEnv;
-                }
-            });
-        }
-    }
-    if (!builder) {
-        forEachBuilder((s) => {
-            if (!filterBuilder(s)) {
-                return;
-            }
-
-            for (let i = 0; i < usableEnvs.length; ++i) {
-                if (usableEnvs[i] in s.environments) {
+                    let candidateEnv: string | undefined;
+                    for (let i = 0; i < envs.length; ++i) {
+                        if (envs[i] in s.environments) {
+                            candidateEnv = envs[i];
+                            break;
+                        }
+                    }
+                    if (!candidateEnv) {
+                        return;
+                    }
                     const builderScore = score(s);
                     if (
                         !builder ||
@@ -1256,12 +1240,49 @@ function scheduleJob(req: JobRequest, requestUpload: () => boolean): JobResult {
                     ) {
                         bestScore = builderScore;
                         builder = s;
-                        env = usableEnvs[i];
-                        break;
+                        foundInCache = true;
+                        env = candidateEnv;
+                    }
+                });
+            }
+        }
+        if (!builder) {
+            forEachBuilder((s) => {
+                if (!filterBuilder(s)) {
+                    return;
+                }
+
+                for (let i = 0; i < envs.length; ++i) {
+                    if (envs[i] in s.environments) {
+                        const builderScore = score(s);
+                        if (
+                            !builder ||
+                            builderScore > bestScore ||
+                            (builderScore === bestScore && s.lastJob < builder.lastJob)
+                        ) {
+                            bestScore = builderScore;
+                            builder = s;
+                            env = envs[i];
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
+    };
+
+    pickBuilder(usableEnvs);
+
+    // Nobody can run this compiler, but maybe the same compiler built for
+    // another host. Only as a last resort: the client then has to work out its
+    // exact target, which costs it a driver invocation per job.
+    let crossCompile = false;
+    if (!builder && req.crossCompile) {
+        const crossEnvs = Environments.instance.crossCompatibleEnvironments(req.environment);
+        if (crossEnvs.length) {
+            pickBuilder(crossEnvs);
+            crossCompile = builder !== undefined;
+        }
     }
     if (!builder) {
         ++jobsFailed;
@@ -1282,10 +1303,15 @@ function scheduleJob(req: JobRequest, requestUpload: () => boolean): JobResult {
         return { kind: "noBuilder", reason: "no builder available" };
     }
 
-    const data: Record<string, string | string[] | undefined | number> = {};
+    const data: Record<string, string | string[] | undefined | number | boolean> = {};
     if (env && env !== req.environment) {
         data.environment = env;
-        data.extraArgs = Environments.instance.extraArgs(req.environment, env);
+        if (crossCompile) {
+            // The client appends its own target arguments; nothing to add here.
+            data.crossCompile = true;
+        } else {
+            data.extraArgs = Environments.instance.extraArgs(req.environment, env);
+        }
     }
     ++activeJobs;
     const utilization = activeJobs / capacity;
@@ -1307,6 +1333,7 @@ function scheduleJob(req: JobRequest, requestUpload: () => boolean): JobResult {
     if (logJobs) {
         console.log(
             `${req.name} ${req.ip} ${req.sourcePath} was assigned to builder ${builder.ip} ${builder.port} ${builder.name} score: ${bestScore} objectCache: ${foundInCache}. ` +
+                (crossCompile ? `Cross compiling with environment ${env}. ` : "") +
                 `Builder has ${builder.activeClients} and performed ${builder.jobsScheduled} jobs. Total active jobs is ${activeJobs}`
         );
     }
@@ -1356,7 +1383,8 @@ server.on("compile", (compile: Compile) => {
             npmVersion: compile.npmVersion,
             sha1: compile.sha1,
             builder: compile.builder,
-            labels: compile.labels
+            labels: compile.labels,
+            crossCompile: compile.crossCompile
         },
         () => requestEnvironment(compile)
     );
