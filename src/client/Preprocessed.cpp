@@ -5,6 +5,26 @@
 #define ZLIB_CONST
 #include <zlib.h>
 
+// Writes the uncompressed preprocessed output to --fisk-cpp-output if set.
+static void writeCppOutput(const std::vector<unsigned char> &data)
+{
+    const std::string path = Config::cppOutput;
+    if (path.empty())
+        return;
+    FILE *f = fopen(path.c_str(), "w");
+    if (!f) {
+        ERROR("Failed to open %s for writing preprocessed output: %d %s", path.c_str(), errno, strerror(errno));
+        return;
+    }
+    const bool ok = data.empty() || fwrite(data.data(), data.size(), 1, f) == 1;
+    if (fclose(f) != 0 || !ok) {
+        ERROR("Failed to write preprocessed output to %s: %d %s", path.c_str(), errno, strerror(errno));
+        unlink(path.c_str());
+        return;
+    }
+    DEBUG("Wrote %zu bytes of preprocessed output to %s", data.size(), path.c_str());
+}
+
 Preprocessed::Preprocessed()
 {
 }
@@ -57,6 +77,8 @@ std::unique_ptr<Preprocessed> Preprocessed::create(const std::string &compiler,
             if (args->flags & (CompilerArgs::CPreprocessed | CompilerArgs::ObjectiveCPreprocessed | CompilerArgs::ObjectiveCPlusPlusPreprocessed | CompilerArgs::CPlusPlusPreprocessed)) {
                 DEBUG("Already preprocessed. No need to do it");
                 ptr->exitStatus = Client::readFile(args->sourceFile(), ptr->stdOut) ? 0 : 1;
+                if (ptr->exitStatus == 0)
+                    writeCppOutput(ptr->stdOut);
             } else {
                 z_stream strm;
                 std::vector<unsigned char> compressed;
@@ -119,6 +141,8 @@ std::unique_ptr<Preprocessed> Preprocessed::create(const std::string &compiler,
                 if (Config::objectCache || Config::dumpSha1) {
                     Client::data().sha1Update(ptr->stdOut.data(), ptr->stdOut.size());
                 }
+                if (ptr->exitStatus == 0)
+                    writeCppOutput(ptr->stdOut);
                 if (Config::compress) {
                     ptr->stdOut = std::move(compressed);
                 }

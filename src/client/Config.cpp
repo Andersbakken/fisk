@@ -90,8 +90,9 @@ Getter<bool> crossCompile("cross-compile",
 Getter<bool> dumpCrossCompileArgs("dump-cross-compile-args",
                                   "Only print the arguments fiskc would add to compile this on a builder for another host",
                                   false);
-Getter<bool> storePreprocessedDataOnError("store-preprocessed-data-on-error", "Set to true to store the preprocessed data on errors",
-                                          false);
+Getter<std::string> cppOutput("cpp-output",
+                              "Write the (uncompressed) preprocessed output to this file. Only happens when fiskc preprocesses the "
+                              "source itself, i.e. not when the job is compiled locally (see --fisk-no-local-slot)");
 Getter<bool> watchdog("watchdog", "Whether watchdog is enabled", true);
 Getter<bool> verify("verify", "Only verify that the npm version is correct", false);
 Getter<unsigned long long> delay("delay", "Delay this many milliseconds before starting", 0);
