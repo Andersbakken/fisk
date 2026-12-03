@@ -203,12 +203,12 @@ bool Config::init(int &argc, char **&argv)
         return false;
     if (!load("/etc/xdg/fisk/client.conf", jsons))
         return false;
-#ifdef FISK_SYSCONFDIR
-    // Set at build time by installs that cannot write to /etc, such as
-    // Homebrew, which keeps configuration in $(brew --prefix)/etc.
-    if (!load(FISK_SYSCONFDIR "/fisk/client.conf.override", jsons))
+#ifdef __APPLE__
+    // Homebrew cannot write to /etc, so the fisk formula installs its
+    // configuration in $(brew --prefix)/etc.
+    if (!load("/opt/homebrew/etc/fisk/client.conf.override", jsons))
         return false;
-    if (!load(FISK_SYSCONFDIR "/fisk/client.conf", jsons))
+    if (!load("/opt/homebrew/etc/fisk/client.conf", jsons))
         return false;
 #endif
 

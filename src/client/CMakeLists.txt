@@ -62,13 +62,6 @@ add_executable(fiskc
     WebSocket.cpp
     main.cpp)
 target_compile_features(fiskc PRIVATE cxx_std_17)
-
-# Another directory to read fisk/client.conf from, after ~/.config and /etc/xdg.
-# For package managers that keep configuration elsewhere (Homebrew: its etc).
-set(FISK_SYSCONFDIR "" CACHE PATH "Extra directory to read fisk/client.conf from")
-if (FISK_SYSCONFDIR)
-    target_compile_definitions(fiskc PRIVATE FISK_SYSCONFDIR="${FISK_SYSCONFDIR}")
-endif ()
 target_link_libraries(fiskc nlohmann_json::nlohmann_json pthread wslay ${OPENSSL_CRYPTO_LIBRARY} ${FISKC_OPENSSL_STATIC_EXTRA_LIBS} LUrlParser tiny-process-library dl ${ZLIB_LIBRARIES})
 
 # backtrace_symbols_fd() in the crash handler can only name symbols in the
