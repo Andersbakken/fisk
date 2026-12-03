@@ -1008,6 +1008,12 @@ bool Client::parseCrossCompileArguments(const std::string &driverOutput, std::ve
         args->push_back("-isysroot");
         args->push_back("-Xclang");
         args->push_back(sysroot);
+        // With no sysroot for the driver, the builder's clang falls back to the
+        // bare /usr/include and /usr/local/include; with one for cc1 it then
+        // warns that those are unsafe for cross compilation (on under
+        // -Weverything). Nothing is looked up in them since the input is
+        // preprocessed, so it is noise, and it would print for every job.
+        args->push_back("-Wno-poison-system-directories");
     }
     return true;
 }
