@@ -1,6 +1,7 @@
 #include "Preprocessed.h"
 #include "Client.h"
 #include "DaemonSocket.h"
+#include <map>
 #include <process.hpp>
 #define ZLIB_CONST
 #include <zlib.h>
@@ -23,6 +24,84 @@ static void writeCppOutput(const std::vector<unsigned char> &data)
         return;
     }
     DEBUG("Wrote %zu bytes of preprocessed output to %s", data.size(), path.c_str());
+}
+
+static int runCapture(const std::string &commandLine, std::string &out, std::string &err)
+{
+    DEBUG("Executing:\n%s", commandLine.c_str());
+    TinyProcessLib::Process proc(
+        commandLine,
+        std::string(),
+        [&out](const char *bytes, size_t n) {
+        out.append(bytes, n);
+    },
+        [&err](const char *bytes, size_t n) {
+        err.append(bytes, n);
+    });
+    return proc.get_exit_status();
+}
+
+// Parses -dM output into macro name -> full #define line.
+static std::map<std::string, std::string> parseMacroDump(const std::string &dump)
+{
+    std::map<std::string, std::string> ret;
+    size_t pos = 0;
+    while (pos < dump.size()) {
+        size_t end = dump.find('\n', pos);
+        if (end == std::string::npos)
+            end = dump.size();
+        if (!dump.compare(pos, 8, "#define ")) {
+            const size_t nameStart = pos + 8;
+            size_t nameEnd = nameStart;
+            while (nameEnd < end && dump[nameEnd] != '(' && dump[nameEnd] != ' ')
+                ++nameEnd;
+            ret[dump.substr(nameStart, nameEnd - nameStart)] = dump.substr(pos, end - pos);
+        }
+        pos = end + 1;
+    }
+    return ret;
+}
+
+// Recovers what -imacros did to the macro table, as #define / #undef lines to
+// put in front of clang's -frewrite-includes output. Only the difference from a
+// run without -imacros is emitted, so the builder keeps its own predefined
+// macros for everything -imacros left alone. Returns the failing exit status, or
+// 0 on success.
+static int buildImacrosPrologue(const std::string &compiler, const CompilerArgs &args, std::string &prologue, std::string &err)
+{
+    std::string baseDump, fullDump;
+    int status = runCapture(args.macroDumpCommandLine(compiler, false), baseDump, err);
+    if (status != 0)
+        return status;
+    status = runCapture(args.macroDumpCommandLine(compiler, true), fullDump, err);
+    if (status != 0)
+        return status;
+
+    const std::map<std::string, std::string> base = parseMacroDump(baseDump);
+    const std::map<std::string, std::string> full = parseMacroDump(fullDump);
+
+    // Wrapped in an entered/left <built-in> pseudo-file, which is where clang
+    // itself reports -imacros content from. Entering it with flag 1 matters: a
+    // plain line marker would leave the definitions in the main file, where
+    // -Wunused-macros (and -Werror) would complain about every unused one. The
+    // rewritten source starts with its own line marker after this.
+    prologue = "# 1 \"<built-in>\" 1\n";
+    for (const auto &[name, line] : base) {
+        if (!full.count(name)) {
+            prologue += "#undef " + name + '\n';
+        }
+    }
+    for (const auto &[name, line] : full) {
+        const auto it = base.find(name);
+        if (it == base.end()) {
+            prologue += line + '\n';
+        } else if (it->second != line) {
+            prologue += "#undef " + name + '\n' + line + '\n';
+        }
+    }
+    prologue += "# 1 \"<built-in>\" 2\n";
+    DEBUG("-imacros prologue:\n%s", prologue.c_str());
+    return 0;
 }
 
 Preprocessed::Preprocessed()
@@ -79,7 +158,10 @@ std::unique_ptr<Preprocessed> Preprocessed::create(const std::string &compiler,
                 ptr->exitStatus = Client::readFile(args->sourceFile(), ptr->stdOut) ? 0 : 1;
                 if (ptr->exitStatus == 0)
                     writeCppOutput(ptr->stdOut);
+            } else if (std::string prologue; args->needsImacrosPrologue() && (ptr->exitStatus = buildImacrosPrologue(compiler, *args, prologue, ptr->stdErr)) != 0) {
+                DEBUG("Failed to recover -imacros definitions: %d", ptr->exitStatus);
             } else {
+                ptr->stdOut.insert(ptr->stdOut.end(), prologue.begin(), prologue.end());
                 z_stream strm;
                 std::vector<unsigned char> compressed;
                 size_t compressOffset = 0;

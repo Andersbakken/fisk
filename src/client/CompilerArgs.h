@@ -97,6 +97,14 @@ struct CompilerArgs
     std::string output() const;
     std::string preprocessCommandLine(const std::string &compiler) const;
 
+    // clang's -frewrite-includes expands -include but drops the macros that
+    // -imacros defines, and the builder cannot reopen the client's files. When
+    // this returns true the macro state -imacros produces is recovered with two
+    // -E -dM runs (macroDumpCommandLine with and without the -imacros options)
+    // and prepended to the preprocessed source.
+    bool needsImacrosPrologue() const;
+    std::string macroDumpCommandLine(const std::string &compiler, bool withImacros) const;
+
     std::string arguments() const;
 };
 

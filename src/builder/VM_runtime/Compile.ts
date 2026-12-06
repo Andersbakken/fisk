@@ -18,6 +18,60 @@ const RECORD_FLAG_NEGATIONS: Record<string, string | undefined> = {
     "-frecord-gcc-switches": "-fno-record-gcc-switches"
 };
 
+// Options the client has already acted on while preprocessing: header search
+// paths, the sysroot, and files read ahead of the source file (-include,
+// -include-pch, -imacros). Their operands name files on the client's filesystem
+// and the builder only receives the preprocessed source, so keeping them makes
+// the compiler look for client files here -- a forced include, for one, gets
+// reopened and fails to resolve now that the search paths are gone, or worse,
+// resolves to some other header. The client has already put their effect into
+// the source: clang's -frewrite-includes inlines -include and -include-pch, gcc's
+// -fdirectives-only output carries every macro definition, and for clang the
+// client prepends the definitions -imacros produced.
+//
+// Each takes an operand, either as the next argument or joined on (-Idir,
+// --include-directory=dir).
+const STRIPPED_WITH_OPERAND = [
+    "-I",
+    "-F",
+    "-cxx-isystem",
+    "-idirafter",
+    "-iframework",
+    "-iframeworkwithsysroot",
+    "-imacros",
+    "-imultiarch",
+    "-imultilib",
+    "-include",
+    "-include-pch",
+    "-iprefix",
+    "-iquote",
+    "-isysroot",
+    "-isystem",
+    "-isystem-after",
+    "-ivfsoverlay",
+    "-iwithprefix",
+    "-iwithprefixbefore",
+    "-iwithsysroot",
+    "-resource-dir",
+    "--imacros",
+    "--include",
+    "--include-directory",
+    "--include-directory-after",
+    "--include-prefix",
+    "--include-with-prefix",
+    "--include-with-prefix-after",
+    "--include-with-prefix-before",
+    "--resource",
+    "--sysroot"
+];
+const STRIPPED_SEPARATE = new Set(STRIPPED_WITH_OPERAND);
+
+// Every option that starts with one of these is one of the above with its
+// operand joined on; nothing else gcc or clang accept shares these prefixes.
+function isStrippedJoined(arg: string): boolean {
+    return STRIPPED_WITH_OPERAND.some((option) => arg.startsWith(option));
+}
+
 export class Compile extends EventEmitter {
     proc: child_process.ChildProcessWithoutNullStreams;
 
@@ -47,6 +101,15 @@ export class Compile extends EventEmitter {
 
         for (let i = 0; i < init.args.length; ++i) {
             // console.log(i, args[i]);
+            if (STRIPPED_SEPARATE.has(init.args[i])) {
+                init.args.splice(i--, 2);
+                continue;
+            }
+            if (isStrippedJoined(init.args[i])) {
+                init.args.splice(i--, 1);
+                continue;
+            }
+
             switch (init.args[i]) {
                 case "-o": {
                     hasDashO = true;
@@ -75,15 +138,6 @@ export class Compile extends EventEmitter {
                         init.args.splice(i--, 1);
                     }
                     continue;
-
-                case "-cxx-isystem":
-                case "-isysroot":
-                case "-isystem":
-                case "-iquote":
-                case "-I":
-                case "-F":
-                    init.args.splice(i--, 2);
-                    break;
 
                 case "-x":
                     hasDashX = true;
@@ -121,13 +175,6 @@ export class Compile extends EventEmitter {
                 case "-arch":
                 case "-b":
                 case "-gcc-toolchain":
-                case "-imacros":
-                case "-imultilib":
-                case "-include":
-                case "-iprefix":
-                case "-ivfsoverlay":
-                case "-iwithprefix":
-                case "-iwithprefixbefore":
                 case "-target":
                 case "-framework":
                     ++i;
@@ -140,13 +187,6 @@ export class Compile extends EventEmitter {
                     if (
                         (!isClang && init.args[i].startsWith("-mlinker-version=")) ||
                         init.args[i].startsWith("-stdlib=") ||
-                        init.args[i].startsWith("-I") ||
-                        init.args[i].startsWith("-F") ||
-                        init.args[i].startsWith("-isystem") ||
-                        init.args[i].startsWith("-isysroot") ||
-                        init.args[i].startsWith("-cxx-isystem") ||
-                        init.args[i].startsWith("-iquote") ||
-                        init.args[i].startsWith("--sysroot=") ||
                         init.args[i].startsWith("--gcc-toolchain=")
                     ) {
                         init.args.splice(i--, 1);

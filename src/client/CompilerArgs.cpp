@@ -50,6 +50,8 @@ static const OptionArg argOptions[] = { { "--CLASSPATH", 1, Sha1 },
                                         { "--extdirs", 1, Sha1 },
                                         { "--for-linker", 1, Sha1 | SkipPreprocess },
                                         { "--force-link", 1, Sha1 | SkipPreprocess },
+                                        { "--imacros", 1, None },
+                                        { "--include", 1, None },
                                         { "--include-directory", 1, None },
                                         { "--include-directory-after", 1, None },
                                         { "--include-prefix", 1, None },
@@ -902,6 +904,120 @@ std::string CompilerArgs::preprocessCommandLine(const std::string &compiler) con
     } else {
         ret += " '-fdirectives-only'";
     }
+    return ret;
+}
+
+enum class ForcedInput
+{
+    None,
+    Include, // -include, --include, -include-pch
+    Imacros // -imacros, --imacros
+};
+
+// Classifies the options that make the preprocessor read a file before the
+// source file. *operands is set to the number of following elements that
+// belong to the option (1 for the separate spelling, 0 for joined ones).
+static ForcedInput forcedInput(const std::string &arg, size_t *operands)
+{
+    *operands = 1;
+    if (arg == "-include" || arg == "--include" || arg == "-include-pch")
+        return ForcedInput::Include;
+    if (arg == "-imacros" || arg == "--imacros")
+        return ForcedInput::Imacros;
+    *operands = 0;
+    if (!strncmp(arg.c_str(), "--include=", 10))
+        return ForcedInput::Include;
+    if (!strncmp(arg.c_str(), "-include", 8) && strncmp(arg.c_str(), "-include-pch", 12))
+        return ForcedInput::Include;
+    if (!strncmp(arg.c_str(), "--imacros=", 10) || !strncmp(arg.c_str(), "-imacros", 8))
+        return ForcedInput::Imacros;
+    return ForcedInput::None;
+}
+
+// Options that write dependency or diagnostic files as a side effect. Returns
+// the number of operands to skip, or -1 if arg is not one of them.
+static int sideEffectOutputOperands(const std::string &arg)
+{
+    if (arg == "-MD" || arg == "-MMD" || arg == "-MP" || arg == "-MG" || arg == "--write-dependencies" || arg == "--write-user-dependencies")
+        return 0;
+    if (arg == "-MF" || arg == "-MT" || arg == "-MQ" || arg == "-MJ" || arg == "-dependency-file" || arg == "-dependency-dot" || arg == "-serialize-diagnostics" || arg == "--serialize-diagnostics")
+        return 1;
+    if (!strncmp(arg.c_str(), "-MF", 3) || !strncmp(arg.c_str(), "-MT", 3) || !strncmp(arg.c_str(), "-MQ", 3) || !strncmp(arg.c_str(), "-MJ", 3) || !strncmp(arg.c_str(), "-Wp,-M", 6))
+        return 0;
+    return -1;
+}
+
+bool CompilerArgs::needsImacrosPrologue() const
+{
+    // gcc's -E -fdirectives-only output already carries every macro definition
+    // (it implies -dD), including those -imacros produced. clang's
+    // -frewrite-includes does not, so they have to be recovered separately.
+    if (!isProbablyClang())
+        return false;
+    for (size_t i = 1; i < commandLine.size(); ++i) {
+        const std::string &arg = commandLine[i];
+        size_t operands;
+        if (forcedInput(arg, &operands) == ForcedInput::Imacros)
+            return true;
+        if (const OptionArg *o = lookupOption(arg))
+            i += o->args;
+    }
+    return false;
+}
+
+std::string CompilerArgs::macroDumpCommandLine(const std::string &compiler, bool withImacros) const
+{
+    std::string ret = compiler;
+    auto append = [&ret](const std::string &arg) {
+        ret += " '";
+        ret += arg;
+        ret += '\'';
+    };
+    const size_t size = commandLine.size();
+    for (size_t i = 1; i < size; ++i) {
+        if (i == sourceFileIndex)
+            continue;
+        const std::string &arg = commandLine[i];
+        size_t operands;
+        const ForcedInput forced = forcedInput(arg, &operands);
+        operands = std::min(operands, size - i - 1);
+        if (forced == ForcedInput::Imacros && withImacros) {
+            for (size_t j = 0; j <= operands; ++j)
+                append(commandLine[i + j]);
+            i += operands;
+            continue;
+        }
+        if (forced != ForcedInput::None) {
+            // -include content is already in the rewritten source.
+            i += operands;
+            continue;
+        }
+        if (const int skip = sideEffectOutputOperands(arg); skip >= 0) {
+            i += std::min(static_cast<size_t>(skip), size - i - 1);
+            continue;
+        }
+        if (const OptionArg *o = lookupOption(arg)) {
+            const size_t count = std::min(o->args, size - i - 1);
+            if (!(o->flags & SkipPreprocess)) {
+                for (size_t j = 0; j <= count; ++j)
+                    append(commandLine[i + j]);
+            }
+            i += count;
+            continue;
+        }
+        if (skipForPreprocessPrefix(arg))
+            continue;
+        append(arg);
+    }
+    append("-w");
+    append("-E");
+    append("-dM");
+    const char *lang = languageName(static_cast<Flag>(flags & LanguageMask));
+    if (*lang) {
+        append("-x");
+        append(lang);
+    }
+    append("/dev/null");
     return ret;
 }
 
