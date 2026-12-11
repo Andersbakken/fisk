@@ -1,6 +1,7 @@
 import EventEmitter from "events";
 import fs from "fs-extra";
 import path from "path";
+import type { InputFile } from "./InputFile";
 import type { VM } from "./VM";
 import type { VMCompileFinished } from "./VMRuntimeMessage";
 
@@ -24,12 +25,14 @@ export class CompileJob extends EventEmitter {
         readonly id: number,
         readonly vm: VM,
         readonly sourcePath: string,
-        readonly clientCwd: string
+        readonly clientCwd: string,
+        readonly inputFiles: InputFile[],
+        sourceFileName?: string
     ) {
         super();
         this.dir = path.join(vm.root, "compiles", String(this.id));
         this.vmDir = path.join("/", "compiles", String(this.id));
-        this.sourceFileName = sourcePath ? path.basename(sourcePath) : "sourcefile";
+        this.sourceFileName = sourceFileName || (sourcePath ? path.basename(sourcePath) : "sourcefile");
         this.cppSize = 0;
         this.startCompile = undefined;
         this.opened = fs.mkdirp(this.dir).then(() => fs.open(path.join(this.dir, this.sourceFileName), "w"));
@@ -47,6 +50,11 @@ export class CompileJob extends EventEmitter {
                 this.cppSize += data.length;
                 this.startCompile = Date.now();
                 await fs.close(fd);
+                await Promise.all(
+                    this.inputFiles.map((file: InputFile) =>
+                        fs.writeFile(path.join(this.dir, file.name), Buffer.from(file.contents, "base64"))
+                    )
+                );
                 return this.vm.send({
                     type: "compile",
                     commandLine: this.commandLine,
@@ -55,7 +63,8 @@ export class CompileJob extends EventEmitter {
                     dir: this.vmDir,
                     sourceFileName: this.sourceFileName,
                     clientSourcePath: this.sourcePath,
-                    clientCwd: this.clientCwd
+                    clientCwd: this.clientCwd,
+                    inputFileNames: this.inputFiles.map((file: InputFile) => file.name)
                 });
             })
             .catch((err: Error) => {

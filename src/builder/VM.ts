@@ -6,6 +6,7 @@ import path from "path";
 import type { CompileFinishedEvent } from "./CompileFinishedEvent";
 import type { CompileOutputFile } from "./CompileOutputFile";
 import type { CompilerInfo } from "../common/CompilerInfo";
+import type { InputFile } from "./InputFile";
 import type { Options } from "@jhanssen/options";
 import type { VMCompileFinished, VMRuntimeMessage } from "./VMRuntimeMessage";
 import type { VMMessage } from "./VMMessage";
@@ -19,7 +20,7 @@ export class VM extends EventEmitter {
 
     constructor(readonly root: string, readonly hash: string, readonly option: Options, compilerInfo: CompilerInfo) {
         super();
-        if (compilerInfo.type !== "clang" && compilerInfo.type !== "gcc") {
+        if (compilerInfo.type !== "clang" && compilerInfo.type !== "gcc" && compilerInfo.type !== "cppcheck") {
             throw new Error(`Unsupported compiler type for environment ${hash}: ${compilerInfo.type}`);
         }
         this.compiles = {};
@@ -153,8 +154,16 @@ export class VM extends EventEmitter {
         });
     }
 
-    startCompile(commandLine: string[], argv0: string, id: number, sourcePath: string, cwd: string): CompileJob {
-        const compile = new CompileJob(commandLine, argv0, id, this, sourcePath, cwd);
+    startCompile(
+        commandLine: string[],
+        argv0: string,
+        id: number,
+        sourcePath: string,
+        cwd: string,
+        inputFiles: InputFile[],
+        sourceFileName?: string
+    ): CompileJob {
+        const compile = new CompileJob(commandLine, argv0, id, this, sourcePath, cwd, inputFiles, sourceFileName);
         this.compiles[compile.id] = compile;
         // console.log("startCompile " + compile.id);
         return compile;

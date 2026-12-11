@@ -1,5 +1,6 @@
 import EventEmitter from "events";
 import WebSocket from "ws";
+import type { InputFile } from "./InputFile";
 import type { JobData } from "./JobData";
 
 export class Job extends EventEmitter implements JobData {
@@ -23,6 +24,9 @@ export class Job extends EventEmitter implements JobData {
     wait?: boolean;
     objectcache?: boolean;
     cwd?: string;
+    inputFiles: InputFile[] = [];
+    // What to call the source file in the job directory, if not after sourcePath.
+    sourceFileName?: string;
     supportsCompressedResponse?: boolean;
     heartbeatTimer?: NodeJS.Timeout;
 

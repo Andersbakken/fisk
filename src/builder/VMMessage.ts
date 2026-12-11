@@ -13,6 +13,10 @@ export interface VMCompileMessage {
     clientSourcePath: string;
     clientCwd: string;
     commandLine: string[];
+    // Files the client sent along with the job, cppcheck's suppression lists and
+    // the like, already written next to the source file. They are inputs, so
+    // they do not go back as outputs.
+    inputFileNames?: string[];
 }
 
 export interface VMDestroyMessage {

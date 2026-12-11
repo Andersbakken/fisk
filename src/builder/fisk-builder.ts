@@ -939,7 +939,15 @@ server.on("job", (job: Job) => {
             assert(jobJob.commandLine, "Must have commandLine");
             assert(jobJob.argv0, "Must have argv0");
             assert(jobJob.cwd, "Must have cwd");
-            j.op = vm.startCompile(jobJob.commandLine, jobJob.argv0, jobJob.id, jobJob.sourcePath, jobJob.cwd);
+            j.op = vm.startCompile(
+                jobJob.commandLine,
+                jobJob.argv0,
+                jobJob.id,
+                jobJob.sourcePath,
+                jobJob.cwd,
+                jobJob.inputFiles,
+                jobJob.sourceFileName
+            );
             if (j.buffer) {
                 j.op.feed(j.buffer);
                 j.buffer = undefined;

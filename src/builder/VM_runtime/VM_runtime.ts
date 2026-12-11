@@ -1,4 +1,5 @@
 import { Compile } from "./Compile";
+import { Cppcheck } from "./Cppcheck";
 import { chroot, getpwnam } from "@andersbakken/fisk-native";
 import assert from "assert";
 import fs from "fs";
@@ -139,7 +140,8 @@ setTimeout(() => {
     }
 }, 1000);
 
-const compiles: Map<number, Compile> = new Map();
+const compilerType = compilerTypeFromArgv();
+const compiles: Map<number, Compile | Cppcheck> = new Map();
 let destroying = false;
 
 process.on("message", (msg: VMMessage) => {
@@ -175,16 +177,25 @@ process.on("message", (msg: VMMessage) => {
                 if (argv.debug) {
                     console.log("Creating new compile", msg.commandLine, msg.argv0, msg.dir);
                 }
-                const compile = new Compile({
-                    args: msg.commandLine,
-                    argv0: msg.argv0,
-                    dir: msg.dir,
-                    debug: argv.debug,
-                    sourceFileName: msg.sourceFileName,
-                    clientSourcePath: msg.clientSourcePath,
-                    compilerType: compilerTypeFromArgv(),
-                    clientCwd: msg.clientCwd
-                });
+                const compile =
+                    compilerType === "cppcheck"
+                        ? new Cppcheck({
+                              args: msg.commandLine,
+                              dir: msg.dir,
+                              debug: argv.debug,
+                              sourceFileName: msg.sourceFileName,
+                              inputFileNames: msg.inputFileNames || []
+                          })
+                        : new Compile({
+                              args: msg.commandLine,
+                              argv0: msg.argv0,
+                              dir: msg.dir,
+                              debug: argv.debug,
+                              sourceFileName: msg.sourceFileName,
+                              clientSourcePath: msg.clientSourcePath,
+                              compilerType,
+                              clientCwd: msg.clientCwd
+                          });
 
                 // console.log("running thing", msg.commandLine);
                 compile.on("stdout", (data) => {
@@ -235,8 +246,8 @@ process.on("message", (msg: VMMessage) => {
     }
 });
 
-function compilerTypeFromArgv(): "clang" | "gcc" {
-    if (argv["compiler-type"] === "clang" || argv["compiler-type"] === "gcc") {
+function compilerTypeFromArgv(): "clang" | "gcc" | "cppcheck" {
+    if (argv["compiler-type"] === "clang" || argv["compiler-type"] === "gcc" || argv["compiler-type"] === "cppcheck") {
         return argv["compiler-type"];
     }
     throw new Error("VM runtime requires a supported --compiler-type " + argv["compiler-type"]);

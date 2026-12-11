@@ -1,5 +1,6 @@
 import { Job } from "./Job";
 import { defaultBacklog } from "../common";
+import { isInputFileName, parseInputFiles } from "./InputFile";
 import EventEmitter from "events";
 import Url from "url-parse";
 import WebSocket from "ws";
@@ -153,6 +154,19 @@ export class Server extends EventEmitter {
                     client.commandLine = json.commandLine;
                     client.argv0 = json.argv0;
                     client.cwd = json.cwd;
+                    const inputFiles = parseInputFiles(json.inputFiles);
+                    if (!inputFiles) {
+                        error("Bad inputFiles");
+                        return;
+                    }
+                    client.inputFiles = inputFiles;
+                    if (json.sourceFileName !== undefined) {
+                        if (!isInputFileName(json.sourceFileName)) {
+                            error("Bad sourceFileName");
+                            return;
+                        }
+                        client.sourceFileName = json.sourceFileName;
+                    }
                     client.connectTime = connectTime;
                     client.wait = json.wait;
                     this.emit("job", client);

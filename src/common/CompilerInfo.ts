@@ -1,4 +1,7 @@
-export type CompilerType = "clang" | "gcc" | "unknown";
+// "cppcheck" is not a compiler, but it is distributed the same way: its
+// environment is packaged by the client, stored by the scheduler and run in a
+// VM on the builders. Only the job the builder runs in it differs.
+export type CompilerType = "clang" | "gcc" | "cppcheck" | "unknown";
 
 export interface CompilerVersion {
     major: number;
@@ -27,7 +30,7 @@ export function isCompilerInfo(value: unknown): value is CompilerInfo {
     if (
         typeof info.hash !== "string" ||
         typeof info.input !== "string" ||
-        (info.type !== "clang" && info.type !== "gcc" && info.type !== "unknown") ||
+        (info.type !== "clang" && info.type !== "gcc" && info.type !== "cppcheck" && info.type !== "unknown") ||
         typeof info.version !== "object" ||
         info.version === null
     ) {
