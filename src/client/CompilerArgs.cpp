@@ -228,7 +228,12 @@ static bool isProbablyClang()
 std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&arguments,
                                                    LocalReason *localReason)
 {
-    const bool objectCache = Config::objectCache;
+    // For cppcheck the command line only drives preprocessing, which happens
+    // here. Plenty that makes a compile run locally is fine for that, and none
+    // of it reaches the cache key: the preprocessed source and cppcheck's own
+    // arguments are what decide the result.
+    const bool cppcheck = Config::isCppcheck();
+    const bool objectCache = Config::objectCache && !cppcheck;
     std::shared_ptr<CompilerArgs> ret = std::make_shared<CompilerArgs>();
     ret->commandLine = std::move(arguments);
     ret->flags = None;
@@ -282,7 +287,7 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
             goto end;
         }
 
-        if (arg == "-fno-integrated-as") {
+        if (arg == "-fno-integrated-as" && !cppcheck) {
             DEBUG("-fno-integrated-as, running local");
             *localReason = Local_NoIntegratedAs;
             ret.reset();
@@ -296,28 +301,28 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
             goto end;
         }
 
-        if (!strncmp(arg.c_str(), "-B", 2)) {
+        if (!strncmp(arg.c_str(), "-B", 2) && !cppcheck) {
             DEBUG("%s, running local", arg.c_str());
             *localReason = Local_BinPath;
             ret.reset();
             goto end;
         }
 
-        if (arg == "-march=native" || arg == "-mcpu=native" || arg == "-mtune=native") {
+        if ((arg == "-march=native" || arg == "-mcpu=native" || arg == "-mtune=native") && !cppcheck) {
             DEBUG("Local archicture optimizations: %s. Run local", arg.c_str());
             *localReason = Local_NativeArch;
             ret.reset();
             goto end;
         }
 
-        if (arg == "-fexec-charset" || arg == "-fwide-exec-charset" || arg == "-finput-charset") {
+        if ((arg == "-fexec-charset" || arg == "-fwide-exec-charset" || arg == "-finput-charset") && !cppcheck) {
             DEBUG("build environment charset conversions: %s. Run local", arg.c_str());
             *localReason = Local_Charset;
             ret.reset();
             goto end;
         }
 
-        if (!strncmp(arg.c_str(), "-fplugin=", 9) || !strncmp(arg.c_str(), "-fsanitize-blacklist=", 21)) {
+        if ((!strncmp(arg.c_str(), "-fplugin=", 9) || !strncmp(arg.c_str(), "-fsanitize-blacklist=", 21)) && !cppcheck) {
             DEBUG("Extra files: %s. Run local", arg.c_str());
             *localReason = Local_ExtraFiles;
             ret.reset();
@@ -473,7 +478,7 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
                 ret.reset();
                 goto end;
             }
-            if (ret->commandLine[i + 1] == "-load") {
+            if (ret->commandLine[i + 1] == "-load" && !cppcheck) {
                 DEBUG("Extra files: %s. Run local", arg.c_str());
                 *localReason = Local_ExtraFiles;
                 ret.reset();
@@ -630,8 +635,10 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
 
             // Hashed as given, absolute path and all. It lands in the object's
             // debug info, so two checkouts must not share a cache entry for it.
-            Client::data().sha1Update(arg.c_str(), arg.size());
-            VERBOSE("SHA1'ing arg %zu [%s]", i, arg.c_str());
+            if (!cppcheck) {
+                Client::data().sha1Update(arg.c_str(), arg.size());
+                VERBOSE("SHA1'ing arg %zu [%s]", i, arg.c_str());
+            }
             continue;
         }
 
@@ -646,8 +653,9 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
         goto end;
     }
 
-    // Check if this looks like a build system compile test
-    {
+    // Check if this looks like a build system compile test. Someone asking
+    // for cppcheck asked for this file.
+    if (!cppcheck) {
         const std::string &src = ret->commandLine[ret->sourceFileIndex];
         std::string basename;
         Client::parsePath(src, &basename, nullptr);
@@ -669,7 +677,7 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
         }
     }
 
-    if (!hasDashC) {
+    if (!hasDashC && !cppcheck) {
         *localReason = Local_Link;
         DEBUG("link job, building local");
         ret.reset();
@@ -698,7 +706,7 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
         ret->flags |= HasDashO;
     }
 
-    if (hasProfiling && !hasProfileDir) {
+    if (hasProfiling && !hasProfileDir && !cppcheck) {
         std::string dir;
         Client::parsePath(ret->output(), nullptr, &dir);
         dir = Client::realpath(dir);
@@ -710,7 +718,7 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
         ret->commandLine.push_back("-fprofile-dir=" + dir);
     }
 
-    if (ret->flags & (HasDashMMD | HasDashMD) && !(ret->flags & HasDashMF)) {
+    if (ret->flags & (HasDashMMD | HasDashMD) && !(ret->flags & HasDashMF) && !cppcheck) {
         const std::string out = ret->output();
         ret->commandLine.push_back("-MF");
         std::string dfile = out.substr(0, out.find_last_of('.')) + ".d";
@@ -731,6 +739,12 @@ end:
 
 void CompilerArgs::finalize(const Client::CompilerInfo &info)
 {
+    // Everything below is about compiling the preprocessed output, which a
+    // cppcheck job never does.
+    if (Config::isCppcheck()) {
+        return;
+    }
+
     const bool hasJSONDiagnostics = ((Config::jsonDiagnostics || Config::jsonDiagnosticsRaw) && info.type == Client::CompilerType::GCC && info.version.major >= 10);
 
     if (hasJSONDiagnostics) {
@@ -882,7 +896,25 @@ static bool skipForPreprocessPrefix(const std::string &arg)
     return false;
 }
 
-std::string CompilerArgs::preprocessCommandLine(const std::string &compiler) const
+// Dependency file generation. A compile keeps it, since the dependency file is
+// written while preprocessing here, but a cppcheck job must not overwrite the
+// build's dependency files with its own. It writes one only where
+// --fisk-cppcheck-depfile says.
+static size_t dependencyOptionArgs(const std::string &arg)
+{
+    if (arg == "-MD" || arg == "-MMD" || arg == "-MP" || arg == "-MG") {
+        return 0;
+    }
+    if (arg == "-MF" || arg == "-MT") {
+        return 1;
+    }
+    if (arg == "-MQ") {
+        return isProbablyClang() ? 1 : 0;
+    }
+    return std::string::npos;
+}
+
+std::string CompilerArgs::preprocessCommandLine(const std::string &compiler, PreprocessMode mode) const
 {
     std::string ret = compiler;
     for (size_t i = 1; i < commandLine.size(); ++i) {
@@ -894,12 +926,38 @@ std::string CompilerArgs::preprocessCommandLine(const std::string &compiler) con
         if (skipForPreprocessPrefix(arg)) {
             continue;
         }
+        if (mode == PreprocessForCppcheck) {
+            const size_t dependencyArgs = dependencyOptionArgs(arg);
+            if (dependencyArgs != std::string::npos) {
+                i += std::min(dependencyArgs, commandLine.size() - i - 1);
+                continue;
+            }
+        }
         ret += " '";
         ret += arg;
         ret += '\'';
     }
     ret += " '-E'";
-    if (isProbablyClang()) {
+    if (mode == PreprocessForCppcheck) {
+        // Fully preprocessed, so cppcheck sees exactly what the compiler would,
+        // builtin macros and all. -CC keeps the comments, inline suppressions
+        // included. gcc marks every expansion of a system header's macro as a
+        // trip into a system header unless told otherwise, and those would be
+        // dropped with the system headers, taking half of every assert() along.
+        ret += " '-CC'";
+        if (!isProbablyClang()) {
+            ret += " '-ftrack-macro-expansion=0'";
+        }
+        // Every header the translation unit read, system ones included since
+        // their macros shape it too. The rule's target is whatever the compiler
+        // calls it; the prerequisites are what matters.
+        const std::string depfile = Config::cppcheckDepfile;
+        if (!depfile.empty()) {
+            ret += " '-MD' '-MF' '";
+            ret += depfile;
+            ret += '\'';
+        }
+    } else if (isProbablyClang()) {
         ret += " '-frewrite-includes'";
     } else {
         ret += " '-fdirectives-only'";

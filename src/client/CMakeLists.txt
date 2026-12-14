@@ -51,6 +51,7 @@ add_executable(fiskc
     Client.cpp
     CompilerArgs.cpp
     Config.cpp
+    Cppcheck.cpp
     DaemonSocket.cpp
     Log.cpp
     Preprocessed.cpp

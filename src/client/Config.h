@@ -355,5 +355,16 @@ extern Getter<bool> verbose;
 extern Getter<bool> debug;
 extern Getter<unsigned long long> delay;
 extern Getter<bool> compress;
+extern Getter<bool> cppcheckSystemHeaders;
+extern Getter<std::string> cppcheckDepfile;
+
+// Everything after --fisk-cppcheck: the cppcheck binary and its arguments.
+// Empty unless fiskc was asked to run cppcheck on the translation unit instead
+// of compiling it.
+extern std::vector<std::string> cppcheckCommand;
+inline bool isCppcheck()
+{
+    return !cppcheckCommand.empty();
+}
 } // namespace Config
 #endif /* CONFIG_H */

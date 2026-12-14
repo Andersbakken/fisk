@@ -13,6 +13,7 @@
 #include "Client.h"
 #include "CompilerArgs.h"
 #include "Config.h"
+#include "Cppcheck.h"
 #include "DaemonSocket.h"
 #include "Log.h"
 #include "Preprocessed.h"
@@ -285,6 +286,16 @@ int main(int argc, char **argv)
         }
 
         DEBUG("Resolved compiler %s (%s) to \"%s\" \"%s\" \"%s\")", data.argv[0], preresolved.c_str(), data.compiler.c_str(), data.resolvedCompiler.c_str(), data.builderCompiler.c_str());
+
+        // Before anything can fall back to running locally, which for cppcheck
+        // needs all of this too.
+        if (Config::isCppcheck()) {
+            std::string error;
+            if (!Cppcheck::init(&error)) {
+                fprintf(stderr, "fiskc: %s\n", error.c_str());
+                return 110;
+            }
+        }
     }
 
     if (Config::dumpCrossCompileArgs) {
@@ -349,6 +360,14 @@ int main(int argc, char **argv)
         daemonSocket.send(DaemonSocket::AcquireCompileSlot);
         daemonSocket.waitForCompileSlot(select);
         Client::runLocal(reason);
+    };
+    // The builder's output files are written; point them at the source file.
+    auto finishCppcheck = [&runLocal]() {
+        std::string error;
+        if (Config::isCppcheck() && !Cppcheck::finishOutputs(&error)) {
+            WARN("Failed to fix up cppcheck output: %s", error.c_str());
+            runLocal("cppcheck output");
+        }
     };
     if (Config::disabled) {
         DEBUG("Have to run locally because we're disabled");
@@ -425,6 +444,18 @@ int main(int argc, char **argv)
     // BEFORE any preprocess-side sha1Update. Preprocessed::create below is what starts the
     // preprocess pipeline, so finalize has to happen here.
     data.compilerArgs->finalize(info);
+
+    if (Config::isCppcheck()) {
+        std::string error;
+        if (!Cppcheck::prepareJob(*data.compilerArgs, &error)) {
+            fprintf(stderr, "fiskc: %s\n", error.c_str());
+            return 110;
+        }
+        // The compiler only preprocesses, here. The job runs in cppcheck's
+        // environment, so that is the one to ask the scheduler for.
+        data.hash = Cppcheck::compilerInfo().hash;
+        DEBUG("Running cppcheck in environment %s", data.hash.c_str());
+    }
 
     if (daemonSocket.hasLocalSlot()) {
         DEBUG("Got local compile slot, running locally");
@@ -519,6 +550,10 @@ int main(int argc, char **argv)
         if (data.preprocessed->stdOut.empty()) {
             WARN("Empty preprocessed output. Running locally");
             runLocal("preprocess error 3");
+        }
+
+        if (Config::isCppcheck()) {
+            Cppcheck::sha1Update();
         }
 
         VERBOSE("SHA1'ing compiler hash [%s]", data.hash.c_str());
@@ -625,11 +660,13 @@ int main(int argc, char **argv)
         // already uploading and building 37MB of environment would be wasted.
         if (schedulerWebsocket && schedulerWebsocket->needsEnvironment) {
             std::string dir;
-            const std::string tarball = Client::prepareEnvironmentForUpload(&dir, info);
+            const bool cppcheck = Config::isCppcheck();
+            const std::string tarball =
+                cppcheck ? Cppcheck::prepareEnvironmentForUpload(&dir) : Client::prepareEnvironmentForUpload(&dir, info);
             // printf("GOT TARBALL %s\n", tarball.c_str());
             if (!tarball.empty()) {
                 select.remove(schedulerWebsocket.get());
-                Client::uploadEnvironment(schedulerWebsocket.get(), tarball, info);
+                Client::uploadEnvironment(schedulerWebsocket.get(), tarball, cppcheck ? Cppcheck::compilerInfo() : info);
             }
             Client::recursiveRmdir(dir);
         }
@@ -681,7 +718,7 @@ int main(int argc, char **argv)
 
     // usleep(1000 * 1000 * 16);
     data.watchdog->transition(Watchdog::AcquiredBuilder);
-    Client::data().builderHasJSONDiagnostics = ((Config::jsonDiagnostics || Config::jsonDiagnosticsRaw) && info.type == Client::CompilerType::GCC && info.version.major >= 10);
+    Client::data().builderHasJSONDiagnostics = ((Config::jsonDiagnostics || Config::jsonDiagnosticsRaw) && info.type == Client::CompilerType::GCC && info.version.major >= 10 && !Config::isCppcheck());
     headers["x-fisk-job-id"] = std::to_string(schedulerResponse.jobId);
     headers["x-fisk-builder-ip"] = data.builderIp;
 
@@ -738,8 +775,15 @@ int main(int argc, char **argv)
         }
     }
 
-    std::vector<std::string> args = data.compilerArgs->commandLine;
-    args[0] = data.builderCompiler;
+    std::vector<std::string> args;
+    if (Config::isCppcheck()) {
+        args.push_back(Cppcheck::BuilderPath);
+        const std::vector<std::string> &jobArgs = Cppcheck::jobArguments();
+        args.insert(args.end(), jobArgs.begin(), jobArgs.end());
+    } else {
+        args = data.compilerArgs->commandLine;
+        args[0] = data.builderCompiler;
+    }
     if (!schedulerResponse.extraArguments.empty()) {
         args.reserve(args.size() + schedulerResponse.extraArguments.size());
         for (std::string &arg : schedulerResponse.extraArguments) {
@@ -762,6 +806,15 @@ int main(int argc, char **argv)
         { "compressed", Config::compress.get() },
         { "bytes", static_cast<int>(data.preprocessed->stdOut.size()) }
     };
+    if (Config::isCppcheck()) {
+        nlohmann::json inputFiles = nlohmann::json::array();
+        for (const Cppcheck::File &file : Cppcheck::inputs()) {
+            inputFiles.push_back({ { "name", file.jobName }, { "contents", Client::base64(file.contents) } });
+        }
+        msg["inputFiles"] = std::move(inputFiles);
+        msg["sourceFileName"] = Cppcheck::translationUnit();
+        msg["argv0"] = Cppcheck::path();
+    }
 
     const std::string json = msg.dump();
     DEBUG("Sending to builder:\n%s\n", json.c_str());
@@ -773,7 +826,7 @@ int main(int argc, char **argv)
         }
         if (builderWebSocket->done) {
             if (builderWebSocket->error.empty()) {
-                if (!data.preprocessed->stdErr.empty()) {
+                if (!data.preprocessed->stdErr.empty() && !Config::isCppcheck()) {
                     if (Client::data().builderHasJSONDiagnostics) {
                         const std::string formatted = Client::formatJSONDiagnostics(data.preprocessed->stdErr);
                         if (!formatted.empty()) {
@@ -787,6 +840,7 @@ int main(int argc, char **argv)
                 data.watchdog->transition(Watchdog::Finished);
                 data.watchdog->stop();
                 closeSchedulerConnection("cachehit");
+                finishCppcheck();
 
                 Client::writeStatistics();
                 return data.exitCode;
@@ -851,6 +905,7 @@ int main(int argc, char **argv)
     data.watchdog->transition(Watchdog::Finished);
     data.watchdog->stop();
     closeSchedulerConnection("builderd");
+    finishCppcheck();
 
     Client::writeStatistics();
     return data.exitCode;

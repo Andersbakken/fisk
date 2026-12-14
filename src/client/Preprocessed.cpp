@@ -1,5 +1,6 @@
 #include "Preprocessed.h"
 #include "Client.h"
+#include "Cppcheck.h"
 #include "DaemonSocket.h"
 #include <map>
 #include <process.hpp>
@@ -108,6 +109,69 @@ Preprocessed::Preprocessed()
 {
 }
 
+// gzip, which is what the builder inflates.
+static std::vector<unsigned char> compress(const std::vector<unsigned char> &data)
+{
+    z_stream strm;
+    strm.zalloc = Z_NULL;
+    strm.zfree = Z_NULL;
+    strm.opaque = Z_NULL;
+    const int r = deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 31, 9, Z_DEFAULT_STRATEGY);
+    assert(r == Z_OK);
+    static_cast<void>(r);
+    std::vector<unsigned char> ret(deflateBound(&strm, static_cast<uLong>(data.size())) + 32);
+    strm.next_in = data.data();
+    strm.avail_in = static_cast<uInt>(data.size());
+    strm.next_out = ret.data();
+    strm.avail_out = static_cast<uInt>(ret.size());
+    const int status = deflate(&strm, Z_FINISH);
+    assert(status == Z_STREAM_END);
+    static_cast<void>(status);
+    ret.resize(strm.total_out);
+    deflateEnd(&strm);
+    return ret;
+}
+
+// Preprocessing for cppcheck. The whole output is needed before anything can
+// be done with it, since the system headers come out of it first, so there is
+// no compressing it as it arrives.
+static void preprocessForCppcheck(Preprocessed *ptr, const std::string &commandLine, const std::shared_ptr<CompilerArgs> &args, bool local)
+{
+    if (args->flags & (CompilerArgs::CPreprocessed | CompilerArgs::ObjectiveCPreprocessed | CompilerArgs::ObjectiveCPlusPlusPreprocessed | CompilerArgs::CPlusPlusPreprocessed)) {
+        DEBUG("Already preprocessed. No need to do it");
+        ptr->exitStatus = Client::readFile(args->sourceFile(), ptr->stdOut) ? 0 : 1;
+    } else {
+        DEBUG("Executing:\n%s", commandLine.c_str());
+        TinyProcessLib::Process proc(
+            commandLine,
+            std::string(),
+            [ptr](const char *bytes, size_t n) {
+            ptr->stdOut.insert(ptr->stdOut.end(), reinterpret_cast<const unsigned char *>(bytes), reinterpret_cast<const unsigned char *>(bytes) + n);
+        },
+            [ptr](const char *bytes, size_t n) {
+            ptr->stdErr.append(bytes, n);
+        });
+        ptr->exitStatus = proc.get_exit_status();
+        DEBUG("Preprocess got status %d", ptr->exitStatus);
+    }
+    if (ptr->exitStatus != 0) {
+        return;
+    }
+
+    const size_t before = ptr->stdOut.size();
+    ptr->stdOut = Cppcheck::filterPreprocessed(ptr->stdOut, !Config::cppcheckSystemHeaders);
+    DEBUG("Translation unit for cppcheck is %zu bytes, %zu before filtering", ptr->stdOut.size(), before);
+    if (local) {
+        return;
+    }
+    if (Config::objectCache || Config::dumpSha1) {
+        Client::data().sha1Update(ptr->stdOut.data(), ptr->stdOut.size());
+    }
+    if (Config::compress) {
+        ptr->stdOut = compress(ptr->stdOut);
+    }
+}
+
 Preprocessed::~Preprocessed()
 {
     wait();
@@ -136,15 +200,18 @@ bool Preprocessed::done() const
 std::unique_ptr<Preprocessed> Preprocessed::create(const std::string &compiler,
                                                    const std::shared_ptr<CompilerArgs> &args,
                                                    Select *select,
-                                                   DaemonSocket *daemonSocket)
+                                                   DaemonSocket *daemonSocket,
+                                                   bool forLocalCppcheck)
 {
     const unsigned long long started = Client::mono();
     Preprocessed *ptr = new Preprocessed;
     std::unique_ptr<Preprocessed> ret(ptr);
-    ret->mThread = std::thread([ptr, args, compiler, started, daemonSocket, select] {
+    ret->mThread = std::thread([ptr, args, compiler, started, daemonSocket, select, forLocalCppcheck] {
         std::string out, err;
         ptr->stdOut.reserve(1024 * 1024);
-        std::string commandLine = args->preprocessCommandLine(compiler);
+        const bool cppcheck = Config::isCppcheck();
+        std::string commandLine =
+            args->preprocessCommandLine(compiler, cppcheck ? CompilerArgs::PreprocessForCppcheck : CompilerArgs::PreprocessForCompile);
 
         DEBUG("Acquiring preprocess slot: %s", commandLine.c_str());
 
@@ -153,7 +220,9 @@ std::unique_ptr<Preprocessed> Preprocessed::create(const std::string &compiler,
         } else {
             ptr->slotDuration = Client::mono() - started;
             DEBUG("Running preprocess: %s", commandLine.c_str());
-            if (args->flags & (CompilerArgs::CPreprocessed | CompilerArgs::ObjectiveCPreprocessed | CompilerArgs::ObjectiveCPlusPlusPreprocessed | CompilerArgs::CPlusPlusPreprocessed)) {
+            if (cppcheck) {
+                preprocessForCppcheck(ptr, commandLine, args, forLocalCppcheck);
+            } else if (args->flags & (CompilerArgs::CPreprocessed | CompilerArgs::ObjectiveCPreprocessed | CompilerArgs::ObjectiveCPlusPlusPreprocessed | CompilerArgs::CPlusPlusPreprocessed)) {
                 DEBUG("Already preprocessed. No need to do it");
                 ptr->exitStatus = Client::readFile(args->sourceFile(), ptr->stdOut) ? 0 : 1;
                 if (ptr->exitStatus == 0)

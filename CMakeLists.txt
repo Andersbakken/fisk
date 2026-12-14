@@ -21,6 +21,7 @@ set(TS_DEPS
     src/builder/Client.ts
     src/builder/CompileFinishedEvent.ts
     src/builder/CompileJob.ts
+    src/builder/InputFile.ts
     src/builder/Job.ts
     src/builder/JobData.ts
     src/builder/JobState.ts
@@ -34,6 +35,7 @@ set(TS_DEPS
     src/builder/VMRuntimeMessage.ts
     src/builder/VM_runtime/CompileInit.ts
     src/builder/VM_runtime/Compile.ts
+    src/builder/VM_runtime/Cppcheck.ts
     src/builder/VM_runtime/ExitEvent.ts
     src/builder/VM_runtime/VM_runtime.ts
     src/builder/fisk-builder.ts

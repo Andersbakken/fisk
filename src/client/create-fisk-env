@@ -29,6 +29,10 @@ usage ()
     echo "For GCC, pass the the gcc binary, the matching g++ will be used automatically."
     echo "For Clang, pass the clang binary."
     echo "Use --addfile <file> to add extra files."
+    echo "Use --addlist <file> to add the files listed in <file>, one"
+    echo "<path><tab><path in environment> per line."
+    echo "For cppcheck, pass --cppcheck <cppcheck_binary>. It is packed as"
+    echo "/usr/bin/cppcheck; its data files are expected in an --addlist."
     echo "For backwards compatibility, the following is also supported:"
     echo "$0 --gcc <gcc_path> <g++_path>"
     echo "$0 --clang <clang_path>"
@@ -81,7 +85,13 @@ convert_path_cdup ()
 {
     local filename="$1"
     local directory=$(dirname $filename)
-    local fixed_directory=$(cd "$directory" >/dev/null && pwd)
+    local fixed_directory=$(cd "$directory" >/dev/null 2>&1 && pwd)
+    # A name in the environment need not exist here (cppcheck's data files are
+    # packed under /usr/bin/cfg), and then there is nothing to resolve.
+    if test -z "$fixed_directory"; then
+        echo $filename
+        return
+    fi
     echo ${fixed_directory}/$(basename $filename)
 }
 
@@ -249,7 +259,12 @@ if test "$1" = "--respect-path"; then
     shift
 fi
 
-if test "$1" = "--gcc"; then
+if test "$1" = "--cppcheck"; then
+    shift
+    added_cppcheck=$1
+    shift
+    cppcheck=1
+elif test "$1" = "--gcc"; then
     shift
     added_gcc=$1
     shift
@@ -315,6 +330,21 @@ else
     fi
 fi
 
+if test -n "$cppcheck"; then
+    if test -z "$added_cppcheck"; then
+        usage
+        exit 1
+    fi
+    if ! test -x "$added_cppcheck" ; then
+        echo "'$added_cppcheck' is no executable."
+        exit 1
+    fi
+    if ! file --mime-type -L "$added_cppcheck" | grep -q ': application/'; then
+        echo "$added_cppcheck is not a binary file."
+        exit 1
+    fi
+fi
+
 if test -n "$gcc"; then
     if test -z "$added_gcc" || test -z "$added_gxx"; then
         usage
@@ -361,9 +391,15 @@ if test -n "$clang"; then
 fi
 
 extrafiles=
-while test "x$1" = "x--addfile"; do
-    shift
-    extrafiles="$extrafiles $1"
+addlists=
+while test "x$1" = "x--addfile" -o "x$1" = "x--addlist"; do
+    if test "x$1" = "x--addfile"; then
+        shift
+        extrafiles="$extrafiles $1"
+    else
+        shift
+        addlists="$addlists $1"
+    fi
     shift
 done
 
@@ -425,6 +461,23 @@ if test -n "$clang"; then
     # -frewrite-includes, so the builder never opens them.
 fi
 
+if test -n "$cppcheck"; then
+    # Always at the same path, whatever the client calls it, so every builder
+    # runs the same command line. cppcheck looks for its cfg/ and platforms/
+    # next to its executable, which is where the --addlist puts them.
+    add_file $(resolve_path $added_cppcheck) /usr/bin/cppcheck
+fi
+
+# Listed files are data, not programs: an --addlist entry that happens to be
+# an executable must not drag its shared libraries in with it. The first entry
+# for a path wins, so the list is in the order its owner wants them looked up.
+for addlist in $addlists; do
+    while IFS="$(printf '\t')" read -r listed_path listed_name; do
+        test -n "$listed_path" -a -n "$listed_name" || continue
+        add_file skipldd "$listed_path" "$listed_name"
+    done < "$addlist"
+done
+
 for extrafile in $extrafiles; do
     if echo $extrafile | grep -q ".:."; then
         add_file `echo $extrafile | awk -F: '{print $1}'` `echo $extrafile | awk -F: '{print $2}'`
@@ -433,7 +486,7 @@ for extrafile in $extrafiles; do
     fi
 done
 
-if test "$is_darwin" = 1; then
+if test "$is_darwin" = 1 -a -z "$cppcheck"; then
     # add dynamic linker
     add_file /usr/lib/dyld
     add_file /usr/bin/gcc

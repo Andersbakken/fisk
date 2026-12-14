@@ -22,6 +22,8 @@ public:
     {
         std::string path;
         size_t size;
+        // A file we did not ask for. Its contents still arrive and are dropped.
+        bool discard { false };
     };
 
     bool wait { false };

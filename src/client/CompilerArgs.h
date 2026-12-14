@@ -95,7 +95,12 @@ struct CompilerArgs
     }
 
     std::string output() const;
-    std::string preprocessCommandLine(const std::string &compiler) const;
+    enum PreprocessMode
+    {
+        PreprocessForCompile,
+        PreprocessForCppcheck
+    };
+    std::string preprocessCommandLine(const std::string &compiler, PreprocessMode mode = PreprocessForCompile) const;
 
     // clang's -frewrite-includes expands -include but drops the macros that
     // -imacros defines, and the builder cannot reopen the client's files. When

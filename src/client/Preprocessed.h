@@ -24,8 +24,10 @@ public:
     unsigned long long duration { 0 };
     unsigned long long slotDuration { 0 };
 
+    // forLocalCppcheck: the output is for a cppcheck run here, so it is neither
+    // compressed nor part of the cache key.
     static std::unique_ptr<Preprocessed> create(const std::string &compiler, const std::shared_ptr<CompilerArgs> &args, Select *select,
-                                                DaemonSocket *daemonSocket);
+                                                DaemonSocket *daemonSocket, bool forLocalCppcheck = false);
 
 private:
     Preprocessed();

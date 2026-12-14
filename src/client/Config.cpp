@@ -98,6 +98,14 @@ Getter<bool> verify("verify", "Only verify that the npm version is correct", fal
 Getter<unsigned long long> delay("delay", "Delay this many milliseconds before starting", 0);
 Getter<bool> compress("compress", "Compress preprocessed output");
 Getter<std::string> nodePath("node-path", "Path to nodejs executable", "node");
+Getter<bool> cppcheckSystemHeaders("cppcheck-system-headers",
+                                   "Keep system headers in the translation unit given to cppcheck. They are dropped by default: cppcheck "
+                                   "models the standard library with its cfg files and often cannot parse its implementation",
+                                   false);
+Getter<std::string> cppcheckDepfile("cppcheck-depfile",
+                                    "Write a dependency file for the translation unit given to cppcheck here, as -MD -MF would for a compile. "
+                                    "The compile command's own dependency options are ignored for cppcheck");
+std::vector<std::string> cppcheckCommand;
 static Separator s4;
 static Separator s5("Timeouts:");
 Getter<unsigned long long> daemonConnectTimeout("daemon-connect-timeout", "Set daemon connect timeout", 10000);
@@ -230,6 +238,25 @@ bool Config::init(int &argc, char **&argv)
     originalArgs.resize(argc);
     for (int j = 0; j < argc; ++j) {
         originalArgs[j] = argv[j];
+    }
+
+    // --fisk-cppcheck takes the rest of the command line, which is cppcheck's,
+    // so it has to come off before anything else looks at the arguments.
+    for (int j = 1; j < argc; ++j) {
+        if (!strncmp(argv[j], "--fisk-cppcheck=", 16)) {
+            fprintf(stderr, "--fisk-cppcheck takes the cppcheck command line as the arguments that follow it\n");
+            return false;
+        }
+        if (!strcmp(argv[j], "--fisk-cppcheck")) {
+            cppcheckCommand.assign(argv + j + 1, argv + argc);
+            if (cppcheckCommand.empty()) {
+                fprintf(stderr, "--fisk-cppcheck needs a cppcheck command line after it\n");
+                return false;
+            }
+            argc = j;
+            argv[argc] = nullptr;
+            break;
+        }
     }
 
     if (argc > 1 && !access(argv[1], X_OK)) {
@@ -488,6 +515,7 @@ void Config::usage(FILE *f)
     fprintf(f, "  --help%*s%s (false)\n", max - 11, "", "Display this help (if argv0 is fiskc)");
     fprintf(f, "  --version%*s%s (false)\n", max - 14, "", "Display version information (if argv0 is fiskc)");
     fprintf(f, "  --%*s%s\n", max - 7, "", "Treat all arguments before this as fiskc options. E.g. --scheduler=... -- = --fisk-scheduler=...");
+    fprintf(f, "  --fisk-cppcheck <cppcheck> [args]%*s%s\n", std::max(1, max - 38), "", "Run cppcheck on the translation unit instead of compiling it. Must come last");
 
     for (const GetterBase *getter : sOrderedGetters) {
         if (getter->jsonKey().empty()) {

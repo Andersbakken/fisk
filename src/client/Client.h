@@ -328,7 +328,11 @@ enum class CompilerType
 {
     Unknown,
     GCC,
-    Clang
+    Clang,
+    // Not a compiler, but its environment is described and distributed the
+    // same way. Only ever the type of a cppcheck environment, never what the
+    // daemon reports for a compiler.
+    Cppcheck
 };
 
 const char *compilerTypeToString(CompilerType type);
@@ -363,6 +367,13 @@ bool parseCrossCompileArguments(const std::string &driverOutput, std::vector<std
 
 bool uploadEnvironment(SchedulerWebSocket *schedulerWebSocket, const std::string &tarball, const CompilerInfo &compilerInfo);
 std::string prepareEnvironmentForUpload(std::string *dir, const CompilerInfo &compilerInfo);
+// The pieces prepareEnvironmentForUpload is made of, for environments that are
+// not a compiler's. writeEnvironmentInfo writes what becomes /etc/compiler_info:
+// the metadata line the scheduler and builders read, then text for humans.
+// createEnvironment runs create-fisk-env with args in dir and returns the
+// tarball it made, or an empty string.
+bool writeEnvironmentInfo(const std::string &file, const std::string &originalPath, const CompilerInfo &compilerInfo, const std::string &text);
+std::string createEnvironment(const std::string &dir, const std::vector<std::string> &args);
 bool isAtty();
 std::string formatJSONDiagnostics(const std::string &json);
 } // namespace Client

@@ -1,5 +1,6 @@
 #include "Client.h"
 #include "Config.h"
+#include "Cppcheck.h"
 #include "DaemonSocket.h"
 #include "Preprocessed.h"
 #include "SchedulerWebSocket.h"
@@ -636,6 +637,11 @@ static std::string argsAsString()
 
 void Client::runLocal(const std::string &reason)
 {
+    if (Config::isCppcheck()) {
+        // There is no compile to fall back to. Running locally means running
+        // the same analysis here, which Cppcheck does without returning.
+        Cppcheck::runLocal(reason);
+    }
     checkInterfaces();
     const Client::Data &data = Client::data();
     DEBUG("Running local because %s\n%s", reason.c_str(), argsAsString().c_str());
@@ -739,6 +745,8 @@ const char *Client::compilerTypeToString(CompilerType type)
             return "gcc";
         case CompilerType::Clang:
             return "clang";
+        case CompilerType::Cppcheck:
+            return "cppcheck";
     }
     assert(0 && "Impossible impossibility");
     return "";
@@ -1120,6 +1128,85 @@ bool Client::uploadEnvironment(SchedulerWebSocket *schedulerWebSocket, const std
 extern "C" const unsigned char create_fisk_env[];
 extern "C" const unsigned create_fisk_env_size;
 
+bool Client::writeEnvironmentInfo(const std::string &file, const std::string &originalPath, const CompilerInfo &compilerInfo, const std::string &text)
+{
+    const Client::Data &data = Client::data();
+    FILE *f = fopen(file.c_str(), "w");
+    if (!f) {
+        ERROR("Failed to create info file: %s %d %s", file.c_str(), errno, strerror(errno));
+        return false;
+    }
+
+    const std::string metadataLine = nlohmann::json {
+        { "environmentInfoVersion", EnvironmentInfoVersion },
+        { "hash", data.hash },
+        { "system", systemName },
+        { "originalPath", originalPath },
+        { "compilerInfo", compilerInfoJSON(compilerInfo) }
+    }.dump() +
+        "\n";
+    if (fwrite(metadataLine.data(), 1, metadataLine.size(), f) != metadataLine.size()) {
+        ERROR("Failed to write compiler metadata to %s: %d %s", file.c_str(), errno, strerror(errno));
+        fclose(f);
+        return false;
+    }
+
+    ssize_t w;
+    EINTRWRAP(w, fwrite(text.c_str(), 1, text.size(), f));
+    if (w != static_cast<ssize_t>(text.size())) {
+        ERROR("Failed to write to %s: %d %s", file.c_str(), errno, strerror(errno));
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    return true;
+}
+
+std::string Client::createEnvironment(const std::string &dir, const std::vector<std::string> &args)
+{
+    std::string stdOut, stdErr;
+    TinyProcessLib::Process proc(
+        "bash",
+        dir,
+        [&stdOut](const char *bytes, size_t n) {
+        stdOut.append(bytes, n);
+            // printf("%s", std::string(bytes, n).c_str());
+        if (Log::minLogLevel <= Log::Debug)
+            Log::log(Log::Debug, std::string(bytes, n), Log::NoTrailingNewLine);
+    },
+        [&stdErr](const char *bytes, size_t n) {
+        stdErr.append(bytes, n);
+            // fprintf(stderr, "%s", std::string(bytes, n).c_str());
+        if (Log::minLogLevel <= Log::Debug)
+            Log::log(Log::Debug, std::string(bytes, n), Log::NoTrailingNewLine);
+    },
+        true);
+
+    // The script turns ARG1..ARGn back into its positional parameters.
+    std::string exports, commandLine;
+    for (size_t i = 0; i < args.size(); ++i) {
+        exports += Client::format("export ARG%zu=%s\n", i + 1, args[i].c_str());
+        commandLine += ' ' + args[i];
+    }
+    proc.write(exports);
+    proc.write(reinterpret_cast<const char *>(create_fisk_env), create_fisk_env_size);
+    DEBUG("Running create-fisk-env%s", commandLine.c_str());
+    proc.close_stdin();
+    const int exit_status = proc.get_exit_status();
+    if (exit_status) {
+        ERROR("Failed to run create-fisk-env: %s", stdErr.c_str());
+        return std::string();
+    }
+    if (stdOut.size() > 1 && stdOut[stdOut.size() - 1] == '\n')
+        stdOut.resize(stdOut.size() - 1);
+    const size_t idx = stdOut.rfind("\ncreating ");
+    if (idx == std::string::npos) {
+        ERROR("Failed to parse stdout of create-fisk-env:\n%s", stdOut.c_str());
+        return std::string();
+    }
+    return Client::format("%s/%s", dir.c_str(), stdOut.substr(idx + 10).c_str());
+}
+
 std::string Client::prepareEnvironmentForUpload(std::string *directory, const CompilerInfo &compilerInfo)
 {
     const Client::Data &data = Client::data();
@@ -1140,28 +1227,8 @@ std::string Client::prepareEnvironmentForUpload(std::string *directory, const Co
     // printf("GOT DIR %s\n", dir);
 
     const std::string info = Client::format("%s/compiler-info_%s", dir, data.hash.c_str());
-    FILE *f = fopen(info.c_str(), "w");
-    if (!f) {
-        ERROR("Failed to create info file: %s %d %s", info.c_str(), errno, strerror(errno));
-        return std::string();
-    }
-
-    const std::string metadataLine = nlohmann::json {
-        { "environmentInfoVersion", EnvironmentInfoVersion },
-        { "hash", data.hash },
-        { "system", systemName },
-        { "originalPath", data.resolvedCompiler },
-        { "compilerInfo", compilerInfoJSON(compilerInfo) }
-    }.dump() +
-        "\n";
-    if (fwrite(metadataLine.data(), 1, metadataLine.size(), f) != metadataLine.size()) {
-        ERROR("Failed to write compiler metadata to %s: %d %s", info.c_str(), errno, strerror(errno));
-        fclose(f);
-        return std::string();
-    }
-
+    std::string stdOut, stdErr;
     {
-        std::string stdOut, stdErr;
         TinyProcessLib::Process proc(
             data.resolvedCompiler + " -v",
             dir,
@@ -1174,61 +1241,16 @@ std::string Client::prepareEnvironmentForUpload(std::string *directory, const Co
         const int exit_status = proc.get_exit_status();
         if (exit_status) {
             ERROR("Failed to run %s -v\n%s", data.resolvedCompiler.c_str(), stdErr.c_str());
-            fclose(f);
             return std::string();
         }
-        stdOut += stdErr;
-        filter(stdOut);
-        ssize_t w;
-        EINTRWRAP(w, fwrite(stdOut.c_str(), 1, stdOut.size(), f));
-        if (w != static_cast<int>(stdOut.size())) {
-            ERROR("Failed to write to %s: %d %s", info.c_str(), errno, strerror(errno));
-            fclose(f);
-            return std::string();
-        }
-        fclose(f);
     }
-
-    std::string stdOut, stdErr;
-    TinyProcessLib::Process proc(
-        "bash",
-        dir,
-        [&stdOut](const char *bytes, size_t n) {
-        stdOut.append(bytes, n);
-            // printf("%s", std::string(bytes, n).c_str());
-        if (Log::minLogLevel <= Log::Debug)
-            Log::log(Log::Debug, std::string(bytes, n), Log::NoTrailingNewLine);
-    },
-        [&stdErr](const char *bytes, size_t n) {
-        stdErr.append(bytes, n);
-            // fprintf(stderr, "%s", std::string(bytes, n).c_str());
-        if (Log::minLogLevel <= Log::Debug)
-            Log::log(Log::Debug, std::string(bytes, n), Log::NoTrailingNewLine);
-    },
-        true);
-
-    proc.write(Client::format("export ARG1=%s\n"
-                              "export ARG2=--addfile\n"
-                              "export ARG3=%s:/etc/compiler_info\n",
-                              data.resolvedCompiler.c_str(),
-                              info.c_str()));
-    proc.write(reinterpret_cast<const char *>(create_fisk_env), create_fisk_env_size);
-    DEBUG("Running create-fisk-env %s --addfile %s:/etc/compiler_info", data.resolvedCompiler.c_str(), info.c_str());
-    proc.close_stdin();
-    const int exit_status = proc.get_exit_status();
-    if (exit_status) {
-        ERROR("Failed to run create-fisk-env: %s", stdErr.c_str());
+    stdOut += stdErr;
+    filter(stdOut);
+    if (!writeEnvironmentInfo(info, data.resolvedCompiler, compilerInfo, stdOut)) {
         return std::string();
     }
-    if (stdOut.size() > 1 && stdOut[stdOut.size() - 1] == '\n')
-        stdOut.resize(stdOut.size() - 1);
-    const size_t idx = stdOut.rfind("\ncreating ");
-    if (idx == std::string::npos) {
-        ERROR("Failed to parse stdout of create-fisk-env:\n%s", stdOut.c_str());
-        return std::string();
-    }
-    std::string tarball = Client::format("%s/%s", dir, stdOut.substr(idx + 10).c_str());
-    return tarball;
+
+    return createEnvironment(dir, { data.resolvedCompiler, "--addfile", info + ":/etc/compiler_info" });
 }
 
 bool Client::isAtty()

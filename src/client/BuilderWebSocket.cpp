@@ -1,4 +1,5 @@
 #include "BuilderWebSocket.h"
+#include "Cppcheck.h"
 
 std::string BuilderWebSocket::type() const
 {
@@ -63,10 +64,27 @@ void BuilderWebSocket::onMessage(MessageType messageType, const void *bytes, siz
         const nlohmann::json &index = msg.value("index", nlohmann::json());
         const bool hasIndex = index.is_array();
         data.exitCode = msg.value("exitCode", -1);
-        const std::string stdOut = msg.value("stdout", std::string());
-        const std::string stdErr = msg.value("stderr", std::string());
+        std::string stdOut = msg.value("stdout", std::string());
+        std::string stdErr = msg.value("stderr", std::string());
+        const bool cppcheck = Config::isCppcheck();
 
-        if (data.exitCode) {
+        if (cppcheck) {
+            // A failing exit code is just findings with --error-exitcode, so none
+            // of the compile's guesswork about it applies. What does is a cppcheck
+            // that did not exit at all, which the builder reports as 111.
+            if (data.exitCode == 111) {
+                WARN("cppcheck crashed on builder %s analyzing %s, running locally:\n%s",
+                     url().c_str(),
+                     data.compilerArgs->sourceFile().c_str(),
+                     Client::base64(stdErr).c_str());
+                data.watchdog->stop();
+                error = "cppcheck crashed";
+                done = true;
+                return;
+            }
+            stdOut = Cppcheck::rewrite(stdOut);
+            stdErr = Cppcheck::rewrite(stdErr);
+        } else if (data.exitCode) {
             std::string uncolored;
             const std::string *haystack;
             if (stdErr.size() < 128 * 1024 && !Client::data().builderHasJSONDiagnostics) {
@@ -88,7 +106,9 @@ void BuilderWebSocket::onMessage(MessageType messageType, const void *bytes, siz
             fprintf(stderr, "error: exit code: %d Fisk builder: %s source file: %s cache: %s fisk-version: %s\n", data.exitCode, url().c_str(), data.compilerArgs->sourceFile().c_str(), data.objectCache ? "true" : "false", npm_version);
         }
 
-        if (!data.preprocessed->stdErr.empty()) {
+        // Not for cppcheck: the preprocessor's warnings mixed into cppcheck's
+        // stderr would corrupt --xml.
+        if (!data.preprocessed->stdErr.empty() && !cppcheck) {
             if (Client::data().builderHasJSONDiagnostics) {
                 const std::string formatted = Client::formatJSONDiagnostics(data.preprocessed->stdErr);
                 if (!formatted.empty()) {
@@ -131,7 +151,20 @@ void BuilderWebSocket::onMessage(MessageType messageType, const void *bytes, siz
                     done = true;
                     return;
                 }
-                if (!ff.size) {
+                if (cppcheck) {
+                    // Named as in the job directory; ours are wherever the user said.
+                    if (const Cppcheck::File *output = Cppcheck::output(ff.path)) {
+                        ff.path = output->path;
+                    } else {
+                        DEBUG("Ignoring cppcheck output %s", ff.path.c_str());
+                        ff.discard = true;
+                    }
+                }
+                if (ff.discard) {
+                    if (ff.size) {
+                        files.push_back(ff);
+                    }
+                } else if (!ff.size) {
                     FILE *f = fopen(ff.path.c_str(), "w");
                     DEBUG("Opened file [%s] -> [%s] -> %p", ff.path.c_str(), Client::realpath(ff.path).c_str(), f);
                     if (!f) {
@@ -176,6 +209,11 @@ void BuilderWebSocket::handleFileContents(const void *data, size_t len)
         return;
     }
     File &front = files.front();
+    if (front.discard && len == front.size) {
+        files.erase(files.begin());
+        done = files.empty();
+        return;
+    }
     if (len != front.size) {
         ERROR("File size mismatch from builder %s for output file %s: expected %zu bytes, got %zu bytes (source: %s)", url().c_str(), front.path.c_str(), front.size, len, clientData.compilerArgs ? clientData.compilerArgs->sourceFile().c_str() : "unknown");
         clientData.watchdog->stop();

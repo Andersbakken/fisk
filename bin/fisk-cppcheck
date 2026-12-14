@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+#
+# Run cppcheck over every translation unit in a compilation database, through
+# fiskc so the analyses are distributed like compiles.
+#
+# Each entry's compile command becomes
+#
+#   fiskc --fisk-compiler=<compiler> <flags> --fisk-cppcheck <cppcheck> <args> --xml --output-file=<report>
+#
+# run in the entry's directory, with as many jobs in flight as -j says. The
+# per-file reports are then merged into one, which cppcheck-htmlreport and
+# friends take like the report of a single cppcheck run.
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+
+# Options that only matter for producing an object file or its dependency
+# file. fiskc ignores them for cppcheck anyway; leaving them out keeps the
+# commands readable.
+DROP_WITH_ARG = {"-o", "-MF", "-MT", "-MQ"}
+DROP = {"-MD", "-MMD", "-M", "-MM", "-MG", "-MP"}
+
+# Compiler launchers that may sit in front of the real compiler.
+LAUNCHERS = {"ccache", "sccache", "fiskc", "distcc", "icecc"}
+
+
+def entry_arguments(entry):
+    if "arguments" in entry:
+        return list(entry["arguments"])
+    return shlex.split(entry["command"])
+
+
+def strip_launchers(args):
+    while len(args) > 1 and os.path.basename(args[0]) in LAUNCHERS:
+        args = args[1:]
+    return args
+
+
+FISKC_WRAPPER = re.compile(r"""\bfiskc["']?\s+["']?--fisk-compiler=([^\s"']+)""")
+wrapped_compilers = {}
+
+
+def unwrap_compiler(compiler):
+    # Builds often name a script as their compiler that runs it through fiskc,
+    # say exec fiskc --fisk-compiler=/path/to/clang "$@". fiskc preprocesses
+    # with the compiler, and a fiskc started by fiskc refuses to run, so this
+    # needs the compiler the script would have fiskc use.
+    if compiler not in wrapped_compilers:
+        real = compiler
+        try:
+            with open(compiler, "rb") as f:
+                head = f.read(4096)
+            if head.startswith(b"#!"):
+                match = FISKC_WRAPPER.search(head.decode("utf-8", "replace"))
+                if match:
+                    real = match.group(1)
+        except OSError:
+            pass
+        wrapped_compilers[compiler] = real
+    return wrapped_compilers[compiler]
+
+
+def cppcheck_command(entry, options, report):
+    args = strip_launchers(entry_arguments(entry))
+    compiler = args[0]
+    if "/" in compiler and not os.path.isabs(compiler):
+        compiler = os.path.normpath(os.path.join(entry["directory"], compiler))
+    compiler = unwrap_compiler(compiler)
+
+    out = [options.fiskc, "--fisk-compiler=" + compiler]
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg in DROP_WITH_ARG:
+            i += 2
+            continue
+        # -ofile is -o file; -objc* and friends are something else.
+        if arg in DROP or (arg.startswith("-o") and not arg.startswith("-ob")):
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    out += ["-D" + define for define in options.define]
+    out += ["--fisk-cppcheck", options.cppcheck] + options.cppcheck_args
+    out += ["--xml", "--output-file=" + report]
+    return out
+
+
+def report_path(entry, options):
+    source = os.path.normpath(os.path.join(entry["directory"], entry["file"]))
+    # Distinct per entry even when one file is built several ways.
+    digest = hashlib.sha1((entry["directory"] + "\0" + json.dumps(entry_arguments(entry))).encode()).hexdigest()[:10]
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(source))
+    return os.path.join(options.output, "%s-%s.xml" % (name, digest))
+
+
+def error_key(error):
+    # cppcheck reports an error in a header once however many files include
+    # it, so the merged report does too. file0 names the file being analyzed
+    # and is the one thing that differs between those.
+    attributes = tuple(sorted((k, v) for k, v in error.attrib.items() if k != "file0"))
+    children = tuple(ET.tostring(child) for child in error)
+    return attributes, children
+
+
+# What --show prints as it goes, by cppcheck severity.
+SHOW = {
+    "none": set(),
+    "error": {"error"},
+    "warning": {"error", "warning"},
+    "all": {"error", "warning", "style", "performance", "portability"},
+}
+
+
+def report_errors(report):
+    try:
+        return list(ET.parse(report).getroot().iter("error"))
+    except (OSError, ET.ParseError):
+        return []
+
+
+def format_error(error):
+    location = error.find("location")
+    where = "nofile"
+    if location is not None:
+        where = "%s:%s:%s" % (location.get("file"), location.get("line"), location.get("column"))
+    return "%s: %s: %s [%s]" % (where, error.get("severity"), error.get("msg"), error.get("id"))
+
+
+def merge_reports(reports, merged):
+    root = ET.Element("results", version="2")
+    errors = None
+    seen = set()
+    for report in reports:
+        try:
+            tree = ET.parse(report)
+        except (OSError, ET.ParseError) as err:
+            print("fisk-cppcheck: can't read %s: %s" % (report, err), file=sys.stderr)
+            continue
+        if errors is None:
+            cppcheck = tree.getroot().find("cppcheck")
+            if cppcheck is not None:
+                root.append(cppcheck)
+            errors = ET.SubElement(root, "errors")
+        for error in tree.getroot().iter("error"):
+            key = error_key(error)
+            if key not in seen:
+                seen.add(key)
+                errors.append(error)
+    if errors is None:
+        ET.SubElement(root, "errors")
+    ET.indent(root, space="    ")
+    ET.ElementTree(root).write(merged, encoding="UTF-8", xml_declaration=True)
+    return len(seen)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run cppcheck over a compilation database through fiskc.",
+                                     epilog="cppcheck's arguments go after --, for instance -- --enable=all --inline-suppr")
+    parser.add_argument("-p", "--build-path", default=".", help="compile_commands.json or the directory holding it")
+    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="analyses in flight at once")
+    parser.add_argument("-o", "--output", default="cppcheck-reports", help="directory for the reports")
+    parser.add_argument("--merged", help="merged report (default: <output>/cppcheck.xml)")
+    parser.add_argument("--fiskc", default=shutil.which("fiskc") or "fiskc", help="fiskc to run")
+    parser.add_argument("--cppcheck", default="cppcheck", help="cppcheck to run")
+    parser.add_argument("-D", "--define", action="append", default=[],
+                        help="define a macro while preprocessing; cppcheck's own -D has nothing to act on")
+    parser.add_argument("--filter", help="only analyze files whose path matches this regex")
+    parser.add_argument("--exclude", action="append", default=[],
+                        help="don't analyze files whose path matches this regex; may be given more than once")
+    parser.add_argument("--show", choices=sorted(SHOW), default="error",
+                        help="findings to print as they come in, each once (default: error); all of them are in the report")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="print the commands instead of running them")
+    parser.add_argument("cppcheck_args", nargs="*", help="arguments for every cppcheck run, after --")
+    options = parser.parse_args()
+
+    for arg in options.cppcheck_args:
+        if arg == "--xml" or arg.startswith("--output-file=") or arg.startswith("--xml-version="):
+            print("fisk-cppcheck: %s is ours, the reports are xml files in %s" % (arg, options.output), file=sys.stderr)
+            return 1
+    error_exitcode = None
+    for arg in options.cppcheck_args:
+        if arg.startswith("--error-exitcode="):
+            error_exitcode = int(arg.split("=", 1)[1])
+
+    database = options.build_path
+    if os.path.isdir(database):
+        database = os.path.join(database, "compile_commands.json")
+    try:
+        with open(database) as f:
+            entries = json.load(f)
+    except (OSError, ValueError) as err:
+        print("fisk-cppcheck: can't read %s: %s" % (database, err), file=sys.stderr)
+        return 1
+
+    if options.filter:
+        regex = re.compile(options.filter)
+        entries = [e for e in entries if regex.search(os.path.join(e["directory"], e["file"]))]
+    for exclude in options.exclude:
+        regex = re.compile(exclude)
+        entries = [e for e in entries if not regex.search(os.path.join(e["directory"], e["file"]))]
+
+    options.output = os.path.abspath(options.output)
+    merged = os.path.abspath(options.merged or os.path.join(options.output, "cppcheck.xml"))
+    if not options.dry_run:
+        os.makedirs(options.output, exist_ok=True)
+
+    lock = threading.Lock()
+    failures = []
+    findings = []
+    reports = []
+    shown = set()
+    done = [0]
+    stopping = threading.Event()
+    show = SHOW[options.show]
+
+    def run(entry):
+        if stopping.is_set():
+            return
+        report = report_path(entry, options)
+        command = cppcheck_command(entry, options, report)
+        if options.dry_run:
+            with lock:
+                print("cd %s && %s" % (shlex.quote(entry["directory"]), shlex.join(command)))
+            return
+        proc = subprocess.run(command, cwd=entry["directory"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        errors = report_errors(report) if show else []
+        with lock:
+            if stopping.is_set():
+                # Interrupted with the rest of the process group; not a failure.
+                if proc.returncode == 0 or proc.returncode == error_exitcode:
+                    reports.append(report)
+                return
+            done[0] += 1
+            print("[%d/%d] %s" % (done[0], len(entries), entry["file"]), file=sys.stderr)
+            # Progress lines only; the results are in the report.
+            output = b"\n".join(line for line in proc.stdout.splitlines() if not line.startswith(b"Checking "))
+            if output.strip():
+                sys.stderr.buffer.write(output + b"\n")
+                sys.stderr.flush()
+            if proc.returncode == 0 or proc.returncode == error_exitcode:
+                reports.append(report)
+                if proc.returncode:
+                    findings.append(entry["file"])
+            else:
+                failures.append(entry["file"])
+            for error in errors:
+                key = error_key(error)
+                if error.get("severity") in show and key not in shown:
+                    shown.add(key)
+                    print(format_error(error), file=sys.stderr)
+            sys.stderr.flush()
+
+    interrupted = False
+    pool = ThreadPoolExecutor(max_workers=max(1, options.jobs))
+    futures = [pool.submit(run, entry) for entry in entries]
+    try:
+        for future in futures:
+            future.result()
+    except KeyboardInterrupt:
+        # The analyses in flight got the interrupt too. Merge what finished.
+        interrupted = True
+        stopping.set()
+        print("fisk-cppcheck: interrupted, merging the reports so far", file=sys.stderr)
+    pool.shutdown(wait=True, cancel_futures=True)
+
+    if options.dry_run:
+        return 0
+
+    count = merge_reports(sorted(reports), merged)
+    print("fisk-cppcheck: %d findings from %d files in %s" % (count, len(reports), merged), file=sys.stderr)
+    if interrupted:
+        return 130
+    if failures:
+        print("fisk-cppcheck: %d of %d analyses failed:" % (len(failures), len(entries)), file=sys.stderr)
+        for failure in failures:
+            print("  " + failure, file=sys.stderr)
+        return 1
+    if findings:
+        return error_exitcode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
