@@ -703,6 +703,7 @@ std::shared_ptr<CompilerArgs> CompilerArgs::create(std::vector<std::string> &&ar
             VERBOSE("SHA1'ing arg [%s]", out.c_str());
         }
         ret->commandLine.push_back(std::move(out));
+        ret->objectFileIndex = ret->commandLine.size() - 1;
         ret->flags |= HasDashO;
     }
 
