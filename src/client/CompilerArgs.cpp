@@ -939,15 +939,14 @@ std::string CompilerArgs::preprocessCommandLine(const std::string &compiler, Pre
     }
     ret += " '-E'";
     if (mode == PreprocessForCppcheck) {
-        // Fully preprocessed, so cppcheck sees exactly what the compiler would,
-        // builtin macros and all. -CC keeps the comments, inline suppressions
-        // included. gcc marks every expansion of a system header's macro as a
-        // trip into a system header unless told otherwise, and those would be
-        // dropped with the system headers, taking half of every assert() along.
-        ret += " '-CC'";
-        if (!isProbablyClang()) {
-            ret += " '-ftrack-macro-expansion=0'";
-        }
+        // Directives only: the compiler resolves the includes and conditionals,
+        // so cppcheck gets the one configuration that is compiled, but expands
+        // no macros, and passes on every #define and #undef where it saw it.
+        // cppcheck then expands the macros itself and knows which code came
+        // from one, as when it reads the sources; checks that leave macro
+        // expansions alone depend on that. -C keeps the comments, inline
+        // suppressions included.
+        ret += " '-fdirectives-only' '-C'";
         // Every header the translation unit read, system ones included since
         // their macros shape it too. The rule's target is whatever the compiler
         // calls it; the prerequisites are what matters.

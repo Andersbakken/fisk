@@ -6,9 +6,9 @@
 #include <algorithm>
 #include <climits>
 #include <dirent.h>
-#include <initializer_list>
 #include <map>
 #include <process.hpp>
+#include <set>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -43,6 +43,9 @@ struct State
     // The translation unit's cppcheck-suppress-file comments, as --suppress.
     // Found while filtering the preprocessed source, by the preprocessing thread.
     std::vector<std::string> fileSuppressions;
+    // The project headers in the translation unit, as the compiler named them.
+    // Found while filtering too.
+    std::vector<std::string> includedFiles;
     std::string translationUnit;
     std::string sourceFile;
 };
@@ -622,167 +625,67 @@ void moveFileSuppression(std::string &line, const std::string &file)
     line.replace(pos, sizeof(keyword) - 1, replacement);
 }
 
-// What the standard library's macros become, for cppcheck to recognize them
-// again. It knows va_start and NULL through std.cfg, but by now the
-// preprocessor has turned them into compiler builtins it has never heard of:
-// every va_list then looks unstarted and a null pointer from NULL looks like
-// any other value. Expansions this simple can be put back.
-struct Builtin
-{
-    const char *name;
-    const char *standard;
-};
-
-const Builtin builtins[] = {
-    { "__builtin_va_start", "va_start" },
-    { "__builtin_c23_va_start", "va_start" },
-    { "__builtin_va_end", "va_end" },
-    { "__builtin_va_copy", "va_copy" },
-    { "__builtin_va_arg", "va_arg" },
-    { "__null", "NULL" },
-};
-
 bool isIdentifierChar(char ch)
 {
     return isalnum(static_cast<unsigned char>(ch)) || ch == '_';
 }
 
-// Renames the builtins in line, outside string and character literals and
-// comments, padding with spaces so that nothing after them moves. A block
-// comment carried over from an earlier line is not noticed; renaming in one
-// changes nothing.
-void restoreStandardNames(std::string &line)
+// Macros the standard library defines that cppcheck models itself, as
+// functions in std.cfg, as a null pointer for NULL or as keywords for C's
+// bool, true and false (<stdbool.h> before C23). Their definitions stay
+// out of what cppcheck gets, as when it does not read the system headers, or it
+// would see __builtin_va_start, __null or __assert_fail where it knows what
+// va_start, NULL and assert mean.
+bool isModelledMacro(const std::string &name)
 {
-    for (size_t i = 0; i < line.size(); ++i) {
-        const char ch = line[i];
-        if (ch == '"' || ch == '\'') {
-            for (++i; i < line.size() && line[i] != ch; ++i) {
-                if (line[i] == '\\')
-                    ++i;
-            }
-            continue;
-        }
-        if (ch == '/' && i + 1 < line.size()) {
-            if (line[i + 1] == '/')
-                return;
-            if (line[i + 1] == '*') {
-                const size_t end = line.find("*/", i + 2);
-                if (end == std::string::npos)
-                    return;
-                i = end + 1;
-                continue;
-            }
-        }
-        if (ch != '_' || (i && isIdentifierChar(line[i - 1])))
-            continue;
-        size_t end = i;
-        while (end < line.size() && isIdentifierChar(line[end]))
-            ++end;
-        for (const Builtin &builtin : builtins) {
-            const size_t len = strlen(builtin.name);
-            if (end - i == len && !line.compare(i, len, builtin.name)) {
-                const size_t standard = strlen(builtin.standard);
-                line.replace(i, len, builtin.standard);
-                line.insert(i + standard, len - standard, ' ');
-                break;
-            }
-        }
-        i = end - 1;
-    }
+    static const char *const names[] = { "NULL", "assert", "va_start", "va_arg", "va_end", "va_copy", "offsetof", "bool", "true", "false" };
+    return std::any_of(std::begin(names), std::end(names), [&name](const char *modelled) {
+        return name == modelled;
+    });
 }
 
-// Index past the parenthesis that closes the one at open, string and
-// character literals skipped, or npos if it does not close on this line.
-size_t skipParentheses(const std::string &line, size_t open)
+// The directive on a line, if it is one: "define" and the macro's name for
+// #define NAME..., "undef" and the name for #undef NAME, or just the directive
+// for any other.
+struct Directive
 {
-    int depth = 0;
-    for (size_t i = open; i < line.size(); ++i) {
-        const char ch = line[i];
-        if (ch == '"' || ch == '\'') {
-            for (++i; i < line.size() && line[i] != ch; ++i) {
-                if (line[i] == '\\')
-                    ++i;
-            }
-        } else if (ch == '(') {
-            ++depth;
-        } else if (ch == ')' && !--depth) {
-            return i + 1;
-        }
+    std::string name;
+    std::string macro;
+};
+
+bool parseDirective(const std::string &line, Directive *directive)
+{
+    size_t i = 0;
+    auto skipSpace = [&line, &i]() {
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+            ++i;
+    };
+    auto identifier = [&line, &i]() {
+        const size_t start = i;
+        while (i < line.size() && isIdentifierChar(line[i]))
+            ++i;
+        return line.substr(start, i - start);
+    };
+    skipSpace();
+    if (i >= line.size() || line[i] != '#')
+        return false;
+    ++i;
+    skipSpace();
+    directive->name = identifier();
+    directive->macro.clear();
+    if (directive->name == "define" || directive->name == "undef") {
+        skipSpace();
+        directive->macro = identifier();
     }
-    return std::string::npos;
+    return true;
 }
 
-// Matches the tokens in pattern at pos, whitespace between them allowed, and
-// returns where the match ends, or npos.
-size_t matchTokens(const std::string &line, size_t pos, std::initializer_list<const char *> pattern)
+bool endsWithContinuation(const std::string &line)
 {
-    for (const char *token : pattern) {
-        while (pos < line.size() && isspace(static_cast<unsigned char>(line[pos])))
-            ++pos;
-        const size_t len = strlen(token);
-        if (line.compare(pos, len, token))
-            return std::string::npos;
-        pos += len;
-        if (isIdentifierChar(token[len - 1]) && pos < line.size() && isIdentifierChar(line[pos]))
-            return std::string::npos;
-    }
-    return pos;
-}
-
-// glibc's assert() as C++ gets it:
-//
-//   (static_cast <bool> (expr) ? void (0) : __assert_fail ("expr", ...))
-//
-// cppcheck knows assert and what is idiomatic in one, assert(p && "why") for
-// instance. The expansion it takes for code: a string literal converted to
-// bool, conditions that are always true. Puts assert(expr) back, padded to the
-// expansion's length. One that spans lines stays as it is.
-void restoreAsserts(std::string &line)
-{
-    size_t pos = 0;
-    while ((pos = line.find("static_cast", pos)) != std::string::npos) {
-        // The ( that the expansion starts with.
-        size_t start = pos;
-        while (start > 0 && isspace(static_cast<unsigned char>(line[start - 1])))
-            --start;
-        const size_t next = pos + 11;
-        if (!start || line[start - 1] != '(') {
-            pos = next;
-            continue;
-        }
-        --start;
-        const size_t exprOpen = matchTokens(line, pos, { "static_cast", "<", "bool", ">" });
-        size_t exprStart = exprOpen;
-        while (exprStart < line.size() && isspace(static_cast<unsigned char>(line[exprStart])))
-            ++exprStart;
-        if (exprOpen == std::string::npos || exprStart >= line.size() || line[exprStart] != '(') {
-            pos = next;
-            continue;
-        }
-        const size_t exprEnd = skipParentheses(line, exprStart);
-        const size_t argsOpen =
-            exprEnd == std::string::npos ? exprEnd : matchTokens(line, exprEnd, { "?", "void", "(", "0", ")", ":", "__assert_fail" });
-        size_t argsStart = argsOpen;
-        while (argsStart < line.size() && isspace(static_cast<unsigned char>(line[argsStart])))
-            ++argsStart;
-        const size_t argsEnd = argsOpen == std::string::npos || argsStart >= line.size() || line[argsStart] != '('
-            ? std::string::npos
-            : skipParentheses(line, argsStart);
-        const size_t end = argsEnd == std::string::npos ? argsEnd : matchTokens(line, argsEnd, { ")" });
-        if (end == std::string::npos) {
-            pos = next;
-            continue;
-        }
-        std::string replacement = "assert" + line.substr(exprStart, exprEnd - exprStart);
-        replacement.append(end - start - replacement.size(), ' ');
-        line.replace(start, end - start, replacement);
-        pos = start + replacement.size();
-    }
-}
-
-bool mayHaveBuiltins(const unsigned char *data, size_t len)
-{
-    return memmem(data, len, "__builtin_", 10) || memmem(data, len, "__null", 6) || memmem(data, len, "__assert_fail", 13);
+    size_t end = line.size();
+    while (end && (line[end - 1] == '\n' || line[end - 1] == '\r'))
+        --end;
+    return end && line[end - 1] == '\\';
 }
 
 bool needsEscaping(const std::string &str)
@@ -968,10 +871,63 @@ static std::string rewriteFilesTxt(const std::string &text)
     return ret;
 }
 
+static std::string xmlEscape(const std::string &str)
+{
+    std::string ret;
+    for (const char ch : str) {
+        switch (ch) {
+            case '&': ret += "&amp;"; break;
+            case '<': ret += "&lt;"; break;
+            case '>': ret += "&gt;"; break;
+            case '"': ret += "&quot;"; break;
+            case '\'': ret += "&apos;"; break;
+            default: ret += ch; break;
+        }
+    }
+    return ret;
+}
+
+// An analyzer file: <name>.a<N>.
+static bool isAnalyzerFile(const std::string &path)
+{
+    const std::string name = baseName(path);
+    const size_t dot = name.rfind(".a");
+    return dot != std::string::npos && dot + 2 < name.size() && std::all_of(name.begin() + static_cast<std::ptrdiff_t>(dot) + 2, name.end(), [](char ch) {
+        return isdigit(static_cast<unsigned char>(ch));
+    });
+}
+
+// cppcheck lists the files a translation unit included in its analyzer file,
+// and a later run that reuses the results reads them for their inline
+// suppressions. Here cppcheck read one file, so the list is added: the project
+// headers, as the compiler named them, which is also how the results refer to
+// them.
+static std::string addIncludes(const std::string &contents)
+{
+    if (sState.includedFiles.empty() || contents.find("<includes>") != std::string::npos) {
+        return contents;
+    }
+    const size_t end = contents.rfind("</analyzerinfo>");
+    if (end == std::string::npos) {
+        return contents;
+    }
+    std::string includes = "  <includes>\n";
+    for (const std::string &file : sState.includedFiles) {
+        includes += "    <filename>" + xmlEscape(file) + "</filename>\n";
+    }
+    includes += "  </includes>\n";
+    std::string ret = contents;
+    ret.insert(end, includes);
+    return ret;
+}
+
 static std::string rewriteOutput(const Cppcheck::File &file, const std::string &contents)
 {
     if (file.buildDir && baseName(file.path) == "files.txt") {
         return rewriteFilesTxt(contents);
+    }
+    if (file.buildDir && isAnalyzerFile(file.path)) {
+        return addIncludes(Cppcheck::rewrite(contents));
     }
     return Cppcheck::rewrite(contents);
 }
@@ -996,15 +952,15 @@ void Cppcheck::sha1Update()
 std::vector<unsigned char> Cppcheck::filterPreprocessed(const std::vector<unsigned char> &data, bool dropSystemHeaders)
 {
     sState.fileSuppressions.clear();
+    sState.includedFiles.clear();
+    std::set<std::string> included;
     std::vector<unsigned char> ret;
-    ret.reserve(data.size() / 4);
-    bool skipping = false;
+    ret.reserve(data.size() / 2);
     LineMarker marker;
 
-    // The include stack, with whether each file has had nothing but comments
-    // so far, and whether it is a system header. Preprocessor directives are
-    // gone by now, so the former does not see them; cppcheck would, and is a
-    // little stricter for a suppression after one.
+    // The include stack. For each file, whether it has had nothing but
+    // comments so far (top), whether it has had code other than directives,
+    // and whether it is a system header.
     //
     // A file is a system header if it was found as one. #pragma system_header
     // can also make the rest of a file one, and the compiler then flags the
@@ -1017,20 +973,46 @@ std::vector<unsigned char> Cppcheck::filterPreprocessed(const std::vector<unsign
     {
         std::string name;
         bool top;
+        bool code;
         bool system;
     };
 
     std::vector<OpenFile> files;
+    // Whether the current file is a system header or the compiler's own
+    // (<built-in>, <command-line>), and whether its code is dropped. Of
+    // those, only the macro definitions are kept, so that cppcheck has the
+    // compiler's macros wherever the code it gets uses them.
+    bool system = false;
+    bool dropping = false;
+    // A dropped file's line marker, written before the first of its
+    // definitions, if any, so that they are attributed to it.
+    std::string pendingMarker;
+    // Whether the line before ended in a backslash, and if so whether it was
+    // kept: a directive's continuation goes wherever the directive went.
+    bool continuation = false;
+    bool keepContinuation = false;
     bool inComment = false;
+    Directive directive;
     std::string line;
     size_t pos = 0;
     while (pos < data.size()) {
         const unsigned char *start = data.data() + pos;
         const void *newline = memchr(start, '\n', data.size() - pos);
         const size_t len = newline ? static_cast<size_t>(static_cast<const unsigned char *>(newline) - start) + 1 : data.size() - pos;
-        if (parseLineMarker(reinterpret_cast<const char *>(start), len, &marker)) {
+        pos += len;
+        line.assign(reinterpret_cast<const char *>(start), len);
+
+        if (continuation) {
+            continuation = endsWithContinuation(line);
+            if (keepContinuation) {
+                ret.insert(ret.end(), line.begin(), line.end());
+            }
+            continue;
+        }
+
+        if (parseLineMarker(line.c_str(), line.size(), &marker)) {
             if (marker.push || files.empty()) {
-                files.push_back({ marker.file, true, marker.system });
+                files.push_back({ marker.file, true, false, marker.system });
             } else if (marker.pop) {
                 if (files.size() > 1) {
                     files.pop_back();
@@ -1039,38 +1021,65 @@ std::vector<unsigned char> Cppcheck::filterPreprocessed(const std::vector<unsign
                 }
                 files.back().name = marker.file;
             } else if (files.back().name != marker.file) {
-                files.back() = { marker.file, true, marker.system };
-            } else if (marker.system && files.back().top) {
+                files.back() = { marker.file, true, false, marker.system };
+            } else if (marker.system && !files.back().code) {
                 files.back().system = true;
             }
             inComment = false;
-            skipping = dropSystemHeaders && files.back().system;
-            if (!skipping) {
+            system = files.back().system || (!marker.file.empty() && marker.file[0] == '<');
+            dropping = dropSystemHeaders && system;
+            if (dropping) {
+                pendingMarker = marker.line;
+            } else {
+                if (files.size() > 1 && !system && included.insert(marker.file).second) {
+                    sState.includedFiles.push_back(marker.file);
+                }
                 // The flags are gone; older cppchecks lose track of the file with them.
+                pendingMarker.clear();
                 ret.insert(ret.end(), marker.line.begin(), marker.line.end());
                 ret.push_back('\n');
             }
-        } else if (!skipping) {
-            const bool top = !files.empty() && files.back().top;
-            if (!top && !mayHaveBuiltins(start, len)) {
-                ret.insert(ret.end(), start, start + len);
-            } else {
-                line.assign(reinterpret_cast<const char *>(start), len);
-                if (top) {
-                    if (hasCode(line, &inComment)) {
-                        files.back().top = false;
-                    } else if (sState.inlineSuppressions) {
-                        moveFileSuppression(line, files.back().name);
-                    }
+            continue;
+        }
+
+        if (files.empty()) {
+            // Input without line markers, already preprocessed say.
+            files.push_back({ std::string(), true, false, false });
+        }
+        const bool isDirective = parseDirective(line, &directive);
+        const bool definition = isDirective && (directive.name == "define" || directive.name == "undef");
+        bool keep;
+        if (system && definition && isModelledMacro(directive.macro)) {
+            keep = false;
+        } else if (dropping) {
+            keep = definition;
+            if (keep && !pendingMarker.empty()) {
+                ret.insert(ret.end(), pendingMarker.begin(), pendingMarker.end());
+                ret.push_back('\n');
+                pendingMarker.clear();
+            }
+        } else {
+            keep = true;
+            OpenFile &file = files.back();
+            const bool lineHasCode = hasCode(line, &inComment);
+            if (file.top) {
+                if (lineHasCode) {
+                    file.top = false;
+                } else if (sState.inlineSuppressions) {
+                    moveFileSuppression(line, file.name);
                 }
-                if (line.find("__assert_fail") != std::string::npos) {
-                    restoreAsserts(line);
-                }
-                restoreStandardNames(line);
-                ret.insert(ret.end(), line.begin(), line.end());
+            }
+            if (lineHasCode && !isDirective) {
+                file.code = true;
             }
         }
-        pos += len;
+        if (keep) {
+            ret.insert(ret.end(), line.begin(), line.end());
+        }
+        if (isDirective && endsWithContinuation(line)) {
+            continuation = true;
+            keepContinuation = keep;
+        }
     }
     return ret;
 }

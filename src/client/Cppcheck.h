@@ -16,11 +16,13 @@ struct CompilerArgs;
 // that happens in a cppcheck environment, which is made, uploaded and handed
 // out to builders like a compiler's.
 //
-// The translation unit is preprocessed with -E -CC: cppcheck then sees what the
-// compiler sees, predefined macros and all, and still finds the inline
-// suppressions. The system headers are taken out again, since cppcheck models
-// the standard library through its cfg files and tends to choke on the real
-// one.
+// The translation unit is preprocessed with -E -fdirectives-only -C: the
+// compiler resolves the includes and the conditionals, so cppcheck analyzes
+// the configuration that is compiled, but leaves the macros for cppcheck to
+// expand, as when it reads the sources. Comments stay, inline suppressions
+// included. The code in system headers is taken out again, since cppcheck
+// models the standard library through its cfg files and tends to choke on the
+// real one; their macro definitions stay.
 //
 // cppcheck runs from a directory holding the translation unit and copies of
 // any files it reads, under names of our choosing, with every path relative. That
@@ -74,13 +76,16 @@ const File *output(const std::string &jobName);
 // Feeds the job into the object cache key.
 void sha1Update();
 
-// Normalizes the compiler's line markers to #line, which every cppcheck
-// version understands, and optionally drops whatever came from system headers.
-// It renames the builtins va_start, NULL and friends expand to back to the
-// standard names cppcheck models. With --inline-suppr it also takes out the
-// cppcheck-suppress-file comments,
-// which cppcheck cannot honour once the headers are inlined, and turns them
-// into arguments.
+// Makes the translation unit cppcheck gets out of the compiler's output with
+// -fdirectives-only: the includes and conditionals resolved, the macros not
+// expanded. Normalizes the line markers to #line, which every cppcheck version
+// understands. Of system headers and the compiler's own definitions it keeps
+// only the #define and #undef lines unless told otherwise, so cppcheck has
+// every macro but models the standard library through its cfg files; those of
+// the macros it models itself, NULL, assert, va_start and friends, are left
+// out altogether. With --inline-suppr it also takes out the
+// cppcheck-suppress-file comments, which cppcheck cannot honour once the
+// headers are inlined, and turns them into arguments.
 std::vector<unsigned char> filterPreprocessed(const std::vector<unsigned char> &data, bool dropSystemHeaders);
 
 // Replaces the translation unit's name in cppcheck's output with the source file.

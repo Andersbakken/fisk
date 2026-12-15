@@ -22,7 +22,7 @@ line:
 
 `--fisk-cppcheck` must come last; everything after it is cppcheck's. fiskc
 preprocesses the file with the compile command, like a compile but with
-`-E -CC`, and sends the result to a builder that runs cppcheck on it. No object
+`-E -fdirectives-only -C`, and sends the result to a builder that runs cppcheck on it. No object
 or dependency file is written. cppcheck gets an environment of its own,
 holding the binary, the shared libraries it needs, its `cfg/` and
 `platforms/` files and `cppcheck.cfg`; fiskc packs and uploads it the first time
@@ -30,13 +30,19 @@ the scheduler does not have it, as it does for compilers. Two cppchecks share an
 environment only if the binary, the cfg and platform files and `cppcheck.cfg`
 are all identical.
 
-Since the compiler does the preprocessing, cppcheck sees what the compiler
-sees: its predefined macros, the compile command's `-D` and `-I`, and only the
-code the build actually compiles. Comments are kept, so inline suppressions
-work. Whatever came from system headers (`-isystem`, the sysroot, the
-compiler's own) is left out: cppcheck models the standard library with its cfg
-files and often cannot parse the real one. `--fisk-cppcheck-system-headers`
-keeps them. The compile command's dependency options are ignored, so a
+The compiler resolves the includes and the conditionals, so cppcheck analyzes
+the code the build actually compiles, with the compile command's `-D` and `-I`
+and the compiler's predefined macros. It leaves the macros unexpanded:
+cppcheck expands them itself, as when it reads the sources, and so knows
+which code came from a macro, which several of its checks go by. Comments are
+kept, so inline suppressions work. The code from system headers (`-isystem`,
+the sysroot, the compiler's own) is left out, since cppcheck models the
+standard library with its cfg files and often cannot parse the real one, but
+their macro definitions stay, so a project's use of `O_RDONLY` or a vendor
+macro expands as it does for the compiler. The few macros cppcheck models
+itself (`NULL`, `assert`, `va_start` and friends, `offsetof`, C's `bool`,
+`true` and `false`) are left undefined for it to recognize.
+`--fisk-cppcheck-system-headers` keeps the system headers' code as well. The compile command's dependency options are ignored, so a
 cppcheck job does not overwrite the build's dependency files;
 `--fisk-cppcheck-depfile=<file>` has the preprocessor write one for the
 translation unit there instead, for a build system that reruns the analysis
@@ -62,8 +68,9 @@ cppcheck's arguments are handled like this:
 - `--cppcheck-build-dir=` gets this run's results: the job runs with a build
   directory of its own, which starts out empty, and its files are written into
   the given one under the names cppcheck would give them, with `files.txt`
-  pointing at the source file. Nothing in the directory is reused. The
-  analyzer file is the translation unit's as preprocessed, so its hash never
+  pointing at the source file and the analyzer file listing the project
+  headers, as cppcheck's own would, so that a later run reusing it reads their
+  inline suppressions. Nothing in the directory is reused. The analyzer file is the translation unit's as preprocessed, so its hash never
   matches a cppcheck run on the sources; a later run over the sources that is
   to reuse it needs to skip that check (NRDP's cppcheck has
   `--trust-build-dir` for this).
@@ -82,11 +89,10 @@ Some differences from running cppcheck on the sources:
 - Each translation unit is analyzed on its own, so there is no whole program
   analysis (`unusedFunction` across files, CTU checks) unless something runs it
   over the `--cppcheck-build-dir` results afterwards.
-- Macros are already expanded, system ones included. fiskc renames the
-  builtins `va_start`, `va_arg`, `va_copy`, `va_end` and C++'s `NULL` turn
-  into back to the names cppcheck knows, but anything more involved stays
-  expanded: an `assert()` for instance reaches cppcheck as its expansion,
-  which cppcheck may comment on.
+- cppcheck knows the values of the system headers' macros, which it does not
+  when it reads the sources without them, and so sees a little more:
+  `switch (CONSTANT) { case SCHED_FIFO: ... }` can be reported as an
+  unreachable case, for instance.
 - cppcheck quotes the source line of a finding from disk, which a builder does
   not have, so in text output that line is empty for remote runs. Use `--xml`,
   or a `--template` without `{code}`.
